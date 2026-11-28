@@ -8,6 +8,9 @@
 //   --log         print why snow leaves a window
 //   --santa S     send Santa S seconds after start (otherwise he comes every 20–45 minutes)
 //   --santa-every S  a visit every S seconds, for testing (only one sleigh flies at a time)
+//   --surprise-cycle  each opened gift brings the next surprise in turn (tests; normally a weighted roll)
+//   --auto-open S     landed gifts open themselves after S seconds (tests)
+//   --surprise NAME   every gift brings this surprise: snowman, blizzard or encore (tests)
 //   --snapshots D save the visit's layers as PNGs in folder D every 1.5 s (for tests)
 //   --selftest    check the physics invariants and exit
 //
@@ -22,6 +25,9 @@ struct Options {
     var seconds: Double?
     var santa: Double?
     var santaEvery: Double?
+    var surpriseCycle = false
+    var autoOpen: Double?
+    var surprise: String?
     var snapshots: String?
     var fps = 60
     var leadFrames = 1.0
@@ -36,6 +42,9 @@ struct Options {
         seconds = value("--seconds").map { max(0, $0) }
         santa = value("--santa").map { min(3600, max(0, $0)) }
         santaEvery = value("--santa-every").map { min(3600, max(1, $0)) }
+        surpriseCycle = args.contains("--surprise-cycle")
+        autoOpen = value("--auto-open").map { min(600, max(0, $0)) }
+        if let i = args.firstIndex(of: "--surprise"), i + 1 < args.count { surprise = args[i + 1] }
         if let i = args.firstIndex(of: "--snapshots"), i + 1 < args.count { snapshots = args[i + 1] }
         fps = Int(min(120, max(1, value("--fps") ?? 60)))
         leadFrames = min(5, max(0, value("--lead") ?? 1))
@@ -65,6 +74,7 @@ struct Options {
 }
 
 let options = Options(CommandLine.arguments)
+if options.log { setvbuf(stdout, nil, _IOLBF, 0) }      // --log lines arrive as they happen, even through a pipe
 let tracker = WindowTracker(debug: options.log)
 let dock = DockInfo()
 let snowpack = Snowpack(tracker: tracker, dock: dock, screens: currentScreens(),
@@ -92,6 +102,7 @@ do {
 
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }
+controller.testSurprises(cycle: options.surpriseCycle, autoOpen: options.autoOpen, only: options.surprise)
 controller.snapshotDir = options.snapshots
 
 if options.debug {

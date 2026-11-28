@@ -10,7 +10,10 @@ import simd
 @MainActor
 final class Visit {
     /// Atlas order (VisitAtlas.rects); the gifts follow, shape × wrapping (`giftArt`).
-    enum Art: Int { case sleigh, deer0, deer1, deer2, parachute, sparkle, gift }
+    enum Art: Int {
+        case sleigh, deer0, deer1, deer2, parachute, sparkle, wave0, wave1
+        case snowBottom, snowMid0, snowMid1, snowHead, splat0, splat1, smear, snowball, throw0, throw1, star, streak, gift
+    }
     static let wrappings = 6                            // ruby, frost, candy cane, starry night, kraft, pine (make.py)
     static func giftArt(_ shape: Int, _ wrap: Int) -> Int { Art.gift.rawValue + shape * wrappings + wrap }
 
@@ -26,7 +29,11 @@ final class Visit {
     }
     /// A rope as a quadratic curve a → b, bent toward c.
     struct Rope: Equatable { var a, c, b: SIMD2<Float>; var far: Bool }
-    enum Item: Equatable { case sprite(Sprite), rope(Rope) }
+    enum Item: Equatable {
+        case sprite(Sprite), rope(Rope)
+        case shade(alpha: Float, rect: CGRect)                       // the wishing star's darkened sky (global rect)
+        case caption(String, x: Float, y: Float, size: Float, alpha: Float)   // centred text
+    }
 
     // MARK: Tunables
 
@@ -94,6 +101,7 @@ final class Visit {
         var release: Float                   // where the sack lets go: earlier by the gift's drift
         var target: SurfaceKey?              // the window that gets the gift; nil = the bottom (Dock / screen edge)
         var dropped = false
+        var encore = false                   // the rare surprise: a second pass, waving, no gift
         var sag: [SIMD2<Float>] = Array(repeating: .zero, count: 4)   // per rope: sag, its speed
     }
     struct Gift {
@@ -116,9 +124,84 @@ final class Visit {
     }
     struct Spark { var p, v: SIMD2<Float>; var t0: Double }
 
+    /// What opening a gift brings, rolled by weight (`--surprise-cycle`: in turn; `--surprise NAME`:
+    /// always that one, for tests).
+    enum Surprise: String, CaseIterable { case snowman, blizzard, snowball, wish, encore }
+    static let surpriseWeights: [Float] = [30, 25, 25, 12, 8]
+    /// Names for the menu's collection.
+    static let surpriseNames: [Surprise: String] = [.snowman: "Round snowman", .blizzard: "Blizzard", .snowball: "Snowball fight",
+                                                     .wish: "Wishing star", .encore: "Santa's encore"]
+    /// Called when a gift brings a surprise (the menu counts them).
+    var onSurprise: ((Surprise) -> Void)?
+
+    /// Snowball fight: a snowman pops up at the bottom of the screen, winds up and throws a snowball at
+    /// you. It grows as it comes, hits the glass in a big irregular splat, clings, then slides down
+    /// leaving a wet smear and drops off the bottom as a pile of snow. Timed by beats from `t0`.
+    struct Throw {
+        var t0: Double
+        var rect: CGRect                     // the screen (global)
+        var base: SIMD2<Float>               // the snowman's feet
+        var stand: (key: SurfaceKey, dx: Float)   // what he stands on (the Dock or the screen edge)
+        var hit: SIMD2<Float>                // where the splat lands on the glass
+        var splat: Int, spin: Float
+        var landed = false                   // the splat has reached the bottom (its snow is down)
+        var stays = false                    // after the throw he's a regular snowman (in `snowmen`)
+    }
+    private static let throwBeats = (popIn: 0.5, windUp: 1.3, impact: 2.0, stay: 2.8, slide: 5.0)
+
+    /// Wishing star: the sky darkens, a star streaks across shedding glitter that drifts down while
+    /// "Make a wish" fades in, then everything fades back. 10 s.
+    struct Wish {
+        var t0: Double
+        var rect: CGRect
+        var from: SIMD2<Float>, to: SIMD2<Float>
+        var glitter: [(p: SIMD2<Float>, v: SIMD2<Float>, born: Double, life: Double, size: Float, phase: Float)] = []
+        var lastShed = 0.0
+    }
+    static let wishTime = 10.0
+    /// A snowman out of a gift: three round balls on a window (riding it, falling if it goes) who waves
+    /// now and then. A push with the mouse knocks the balls off; they shatter into snow where they land.
+    struct Snowman {
+        enum State: Equatable { case standing(SurfaceKey, dx: Float), falling, melting(Double) }
+        var id: Int, state: State
+        var p: SIMD2<Float>                  // bottom centre
+        var v = SIMD2<Float>.zero
+        var born: Double, waveAt = -10.0, nextWave = 0.0
+    }
+    /// A snowball knocked off a snowman: tumbles, then shatters into snow where it lands.
+    struct Piece {
+        var art: Int, p: SIMD2<Float>, v: SIMD2<Float>, size: SIMD2<Float>, offset: SIMD2<Float>   // offset: image centre from p
+        var angle: Float = 0, spin: Float = 0
+        var radius: Float, snow: Float       // the ball's radius; how much snow it leaves (points²)
+        var key: SurfaceKey?                 // the window it stood on (it may land back on it)
+    }
+    static let snowUnit: Float = 0.7
+    /// The snowman's balls, bottom to top (SVG units): art, image size, centre above the ground, radius,
+    /// image centre from the ball centre, snow left when it shatters (points²).
+    private static let balls: [(art: Art, image: SIMD2<Float>, up: Float, r: Float, offset: Float, snow: Float)] = [
+        (.snowBottom, [58, 58], 25, 25.5, 0, 420), (.snowMid0, [90, 60], 61, 18.5, 0, 260), (.snowHead, [46, 60], 90, 17.5, -4, 200)]
+    private static let snowmanBox = SIMD2<Float>(90, 125) * snowUnit
+    static let snowmanLife = 240.0
+    static let pushGuard = 2.0                          // a new snowman can't be knocked over (the opening click)
+    static let blizzardTime = 37.5
+
     private(set) var flight: Flight?
     private(set) var gifts: [Gift] = []
     private var sparks: [Spark] = []
+    private(set) var snowmen: [Snowman] = []
+    private var pieces: [Piece] = []
+    private var blizzardAt: Double?
+    private var pitches: [Throw] = []
+    private var wish: Wish?
+    private var lastPointer: SIMD2<Float>?
+    private var encoreNext = false
+    private var opened: [(Surprise, SIMD2<Float>, SurfaceKey)] = []   // waiting for the next frame (needs the snowpack)
+    var cycleSurprises = false
+    var forcedSurprise: Surprise?
+    private var surpriseTurn = 0
+    /// `--auto-open S` (tests): landed gifts open themselves after S seconds; snowmen get pushed over
+    /// 3 s after that.
+    var autoOpen: Double?
     var enabled = true
     /// `--santa-every S` (tests): a visit every S seconds instead of every 20–45 minutes.
     var testInterval: Double?
@@ -139,7 +222,16 @@ final class Visit {
     /// Menu: Send Santa Now (and `--santa S` for tests).
     func sendNow(at time: Double? = nil) { nextAt = time ?? now; requested = true }
 
-    var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty }
+    var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty || !snowmen.isEmpty || !pieces.isEmpty || blizzardAt != nil
+        || !pitches.isEmpty || wish != nil }
+
+    /// The blizzard surprise, 0...1: fades in over 2 s, out over the last 4 (37.5 s in all). The renderer adds heavy,
+    /// windy flakes by this much and the piles grow faster.
+    var blizzard: Float {
+        guard let t0 = blizzardAt else { return 0 }
+        let t = Float(now - t0), T = Float(Self.blizzardTime)
+        return max(0, min(1, t / 2, (T - t) / 4))
+    }
 
     // MARK: Frame
 
@@ -161,6 +253,13 @@ final class Visit {
         }
         if flight != nil { stepFlight(dt, sp) }
         stepGifts(dt, sp, wind: wind)
+        for (surprise, p, key) in opened { begin(surprise, at: p, on: key, sp) }
+        opened.removeAll()
+        stepSnowmen(dt, sp)
+        stepPieces(dt, sp)
+        stepThrows(dt, sp)
+        stepWish(dt)
+        if let t0 = blizzardAt, now - t0 > Self.blizzardTime { blizzardAt = nil }
         sparks.removeAll { now - $0.t0 > 0.8 }
         for i in sparks.indices { sparks[i].v.y += 300 * dt; sparks[i].p += sparks[i].v * dt }
     }
@@ -170,6 +269,15 @@ final class Visit {
     /// gift goes to the bottom of the screen (the Dock or the screen edge; in full screen, the edge).
     private func start(_ sp: Snowpack, wind: Float) -> Bool {
         guard let si = sp.screens.indices.randomElement() else { return false }
+        if encoreNext {                                                // a second pass, waving: no gift
+            encoreNext = false
+            let s = sp.screens[si].frame, minY = Float(s.minY) + Float(sp.screens[si].menuBar) + 20
+            let dir: Float = Bool.random() ? 1 : -1
+            flight = Flight(t0: now, screen: si, y0: Float.random(in: minY...max(minY, Float(s.minY) + Float(s.height) / 4)),
+                            x0: dir > 0 ? Float(s.minX) - 320 : Float(s.maxX) + 320, dir: dir, dropX: 0, release: 0,
+                            target: nil, dropped: true, encore: true)
+            return true
+        }
         let s = sp.screens[si].frame, menu = Float(sp.screens[si].menuBar)
         let minY = Float(s.minY) + menu + 20
         let maxY = max(minY, Float(s.minY) + Float(s.height) / 3 - Self.sleighTL.y - Self.sleighSize.y)
@@ -341,6 +449,7 @@ final class Visit {
                 let target: Float = covered(g.p - SIMD2(0, 12), by: sp.surfaces, nearerThan: s.depth) ? 0 : 1
                 g.alpha += (target - g.alpha) * min(1, 12 * dt)
                 if now - g.landedAt > Self.giftLife { g.state = .fading(now) }
+                if let a = autoOpen, now - g.landedAt > a { opened.append((roll(), g.p, key)); popAt(g); g.state = .opening(now) }
             case .opening(let t0):
                 keep = now - t0 < 0.35
             case .fading(let t0):
@@ -359,18 +468,7 @@ final class Visit {
     /// up), stops being the target.
     private func land(_ g: inout Gift, _ sp: Snowpack, from prevY: Float) -> Bool {
         if let t = g.target, sp.snowTop(t, x: g.p.x).map({ $0 < prevY - 4 }) ?? true { g.target = nil }
-        var best: (y: Float, s: Surface)?
-        for s in sp.surfaces {
-            switch (g.target, s.key) {
-            case (let t?, let k): guard k == t else { continue }
-            case (nil, .dock), (nil, .ground): break
-            default: continue
-            }
-            guard let top = sp.snowTop(s.key, x: g.p.x), top > prevY - 0.5, top <= g.p.y, top < best?.y ?? .infinity,
-                  !covered(SIMD2(g.p.x, top - 6), by: sp.surfaces, nearerThan: s.depth) else { continue }
-            best = (top, s)
-        }
-        guard let hit = best else { return false }
+        guard let hit = landing(x: g.p.x, from: prevY, to: g.p.y, target: g.target, sp) else { return false }
         g.p.y = hit.y
         if sp.debugLog { print("Santa's gift landed on \(hit.s.key) at x \(Int(g.p.x)) (aimed at \(Int(g.aim)), target \(g.target.map { "\($0)" } ?? "the bottom"))") }
         g.state = .landed(hit.s.key, dx: g.p.x - Float(hit.s.x))
@@ -379,6 +477,23 @@ final class Visit {
         g.nextWiggle = now + 1.2
         g.v = .zero
         return true
+    }
+
+    /// The snow top something falling at x crosses between prevY and y: on `target` if given, else the
+    /// Dock or the screen edge (falling in front of windows), skipping tops hidden by nearer windows.
+    private func landing(x: Float, from prevY: Float, to y: Float, target: SurfaceKey?, _ sp: Snowpack) -> (y: Float, s: Surface)? {
+        var best: (y: Float, s: Surface)?
+        for s in sp.surfaces {
+            switch (target, s.key) {
+            case (let t?, let k): guard k == t else { continue }
+            case (nil, .dock), (nil, .ground): break
+            default: continue
+            }
+            guard let top = sp.snowTop(s.key, x: x), top > prevY - 0.5, top <= y, top < best?.y ?? .infinity,
+                  !covered(SIMD2(x, top - 6), by: sp.surfaces, nearerThan: s.depth) else { continue }
+            best = (top, s)
+        }
+        return best
     }
 
     private func covered(_ p: SIMD2<Float>, by surfaces: [Surface], nearerThan depth: Float) -> Bool {
@@ -400,18 +515,292 @@ final class Visit {
         }
     }
 
+    /// Everything that rests in one place for a while, each drawn in its own small window: landed gifts
+    /// (which take clicks) and standing snowmen.
+    var resting: [(id: Int, rect: CGRect, clicks: Bool)] {
+        clickable.map { ($0.id, $0.rect, true) } + snowmen.compactMap { f in
+            if case .falling = f.state { return nil }
+            let b = Self.snowmanBox, m: Float = 8
+            return (f.id, CGRect(x: CGFloat(f.p.x - b.x / 2 - m), y: CGFloat(f.p.y - b.y - m), width: CGFloat(b.x + 2 * m), height: CGFloat(b.y + m + 4)), false)
+        }
+    }
+
     func setHover(_ id: Int, _ on: Bool) {
         if let i = gifts.firstIndex(where: { $0.id == id }) { gifts[i].hover = on }
     }
 
-    /// The gift pops in a burst of glints. (What comes out of it: next round.)
+    /// A click on a gift: it pops and brings a surprise.
     func open(_ id: Int) {
-        guard let i = gifts.firstIndex(where: { $0.id == id }), case .landed = gifts[i].state else { return }
+        guard let i = gifts.firstIndex(where: { $0.id == id }), case .landed(let key, _) = gifts[i].state else { return }
+        opened.append((roll(), gifts[i].p, key))
+        popAt(gifts[i])
         gifts[i].state = .opening(now)
-        let c = gifts[i].p - SIMD2(0, Self.centreAboveBottom(gifts[i].shape))
+    }
+
+    private func popAt(_ g: Gift) {
+        let c = g.p - SIMD2(0, Self.centreAboveBottom(g.shape))
         for k in 0..<10 {
             let a = Float(k) / 10 * 2 * .pi + Float.random(in: -0.2...0.2)
             sparks.append(Spark(p: c, v: SIMD2(cos(a), sin(a) - 0.6) * Float.random(in: 110...200), t0: now))
+        }
+    }
+
+    private func roll() -> Surprise {
+        if let s = forcedSurprise { return s }
+        if cycleSurprises { defer { surpriseTurn += 1 }; return Surprise.allCases[surpriseTurn % Surprise.allCases.count] }
+        var r = Float.random(in: 0..<Self.surpriseWeights.reduce(0, +))
+        for (s, w) in zip(Surprise.allCases, Self.surpriseWeights) { r -= w; if r < 0 { return s } }
+        return .snowman
+    }
+
+    // MARK: Surprises
+
+    private func begin(_ surprise: Surprise, at p: SIMD2<Float>, on key: SurfaceKey, _ sp: Snowpack) {
+        if sp.debugLog { print(String(format: "[%.1f] ", now) + "Santa's gift opened: \(surprise) at x \(Int(p.x)) on \(key)") }
+        onSurprise?(surprise)
+        switch surprise {
+        case .snowman:
+            let state: Snowman.State = sp.surfaces.first { $0.key == key }.map { .standing(key, dx: p.x - Float($0.x)) } ?? .falling
+            snowmen.append(Snowman(id: nextID, state: state, p: p, born: now, nextWave: now + 1.5))
+            nextID += 1
+        case .blizzard:
+            blizzardAt = now
+        case .snowball:
+            startThrow(near: p, sp)
+        case .wish:
+            if let s = sp.screens.first(where: { Float($0.frame.minX) <= p.x && p.x < Float($0.frame.maxX) }) ?? sp.screens.first {
+                let r = s.frame, dir: Float = Bool.random() ? 1 : -1
+                let y0 = Float(r.minY) + Float(r.height) * Float.random(in: 0.12...0.22)
+                let a = SIMD2(Float(dir > 0 ? r.minX : r.maxX) - dir * 60, y0)
+                let b = SIMD2(Float(r.midX) + dir * Float(r.width) * 0.32, y0 + Float(r.height) * 0.22)
+                wish = Wish(t0: now, rect: r, from: a, to: b)
+            }
+        case .encore:
+            encoreNext = true
+            sendNow(at: now + 2)
+        }
+    }
+
+    // MARK: Snowball fight
+
+    /// The thrower stands on the Dock if there is one on this screen, else at the very bottom.
+    private func startThrow(near p: SIMD2<Float>, _ sp: Snowpack) {
+        guard let si = sp.screens.firstIndex(where: { Float($0.frame.minX) <= p.x && p.x < Float($0.frame.maxX) }) ?? sp.screens.indices.first else { return }
+        let r = sp.screens[si].frame
+        let dock = sp.surfaces.first { $0.key == .dock && $0.x < r.maxX && $0.x + $0.width > r.minX }
+        let x: Float, y: Float, stand: (key: SurfaceKey, dx: Float)
+        if let d = dock, let top = sp.snowTop(.dock, x: Float(d.x + d.width / 2)) {
+            x = Float(d.x) + Float(d.width) * Float.random(in: 0.2...0.8)
+            y = sp.snowTop(.dock, x: x) ?? top
+            stand = (.dock, x - Float(d.x))
+        } else {
+            x = Float(r.minX) + Float(r.width) * Float.random(in: 0.2...0.8)
+            y = sp.snowTop(.ground(si), x: x) ?? Float(r.maxY)
+            stand = (.ground(si), x - Float(r.minX))
+        }
+        let hit = SIMD2(Float(r.minX) + Float(r.width) * Float.random(in: 0.25...0.75), Float(r.minY) + Float(r.height) * Float.random(in: 0.25...0.42))
+        pitches.append(Throw(t0: now, rect: r, base: SIMD2(x, y), stand: stand, hit: hit, splat: Bool.random() ? Art.splat0.rawValue : Art.splat1.rawValue,
+                            spin: Float.random(in: -0.25...0.25)))
+    }
+
+    /// How far a splat has slid down the glass at time t since impact: it clings, then slides, slowly
+    /// at first (wet snow letting go) and faster as it goes.
+    private static func slide(_ t: Float) -> Float { t < 0 ? 0 : 0.5 * 34 * t * t }
+
+    private func stepThrows(_ dt: Float, _ sp: Snowpack) {
+        var i = 0
+        while i < pitches.count {
+            var th = pitches[i]
+            if !th.stays, now - th.t0 >= Self.throwBeats.stay {               // he stays, like the other snowmen
+                th.stays = true
+                snowmen.append(Snowman(id: nextID, state: .standing(th.stand.key, dx: th.stand.dx), p: th.base, born: now, nextWave: now + 3))
+                nextID += 1
+            }
+            let t = Float(now - th.t0) - Float(Self.throwBeats.slide)
+            let size = Float(th.rect.height) * 0.36
+            let y = th.hit.y + Self.slide(t)
+            if !th.landed, y + size * 0.3 > Float(th.rect.maxY) {           // reaches the bottom: its snow piles up there
+                th.landed = true
+                for k in 0..<3 { sp.burst(x: th.hit.x + Float(k - 1) * size * 0.18, y: Float(th.rect.maxY) - 4, mass: 260, speed: 0.35) }
+            }
+            if y - size / 2 > Float(th.rect.maxY) + 20 { pitches.remove(at: i); continue }
+            pitches[i] = th
+            i += 1
+        }
+    }
+
+    private func throwItems(into out: inout [Item]) {
+        for th in pitches {
+            let t = Float(now - th.t0), b = Self.throwBeats
+            let size = Float(th.rect.height) * 0.36
+            // The splat and the smear it leaves, under everything else.
+            if t >= Float(b.impact) {
+                let k = t - Float(b.impact)
+                let pop: Float = k < 0.1 ? 0.6 + 4.8 * k : (k < 0.22 ? 1.08 - (k - 0.1) * 0.66 : 1)
+                let d = Self.slide(t - Float(b.slide))
+                let y = th.hit.y + d
+                let room: Float = Float(th.rect.maxY) + size * 0.2 - y
+                let fade: Float = max(0, min(1, room / (size * 0.5)))
+                if d > 4 {
+                    let since: Float = t - Float(b.slide)
+                    let smearAlpha: Float = 0.7 * max(0, 1 - since / 9)
+                    out.append(.sprite(Sprite(art: Art.smear.rawValue, x: th.hit.x, y: th.hit.y + d / 2, w: size * 0.5, h: d + size * 0.25,
+                                              alpha: smearAlpha * fade)))
+                }
+                let stretch = 1 + min(0.16, d / 900)
+                out.append(.sprite(Sprite(art: th.splat, x: th.hit.x + 2.5 * sin(d / 40), y: y, w: size * pop, h: size * pop * stretch,
+                                          angle: th.spin, alpha: fade)))
+            }
+            // The thrower: pops up, winds up, throws; then he stays as a regular snowman (`snowmen`).
+            if !th.stays {
+                let squash = min(1, t / Float(b.popIn))
+                for ball in Self.balls {
+                    var art = ball.art
+                    if ball.art == .snowMid0 { art = t < Float(b.popIn) ? .snowMid0 : (t < Float(b.windUp) ? .throw0 : .throw1) }
+                    let img = (art == .throw0 || art == .throw1) ? SIMD2<Float>(90, 84) : ball.image
+                    let c = th.base - SIMD2(0, (ball.up - ball.offset) * Self.snowUnit * squash)
+                    out.append(.sprite(Sprite(art: art.rawValue, x: c.x, y: c.y, w: img.x * Self.snowUnit * squash, h: img.y * Self.snowUnit * squash)))
+                }
+            }
+            // The snowball flying at you: from his hand to the glass, growing as it comes.
+            if t >= Float(b.windUp) && t < Float(b.impact) {
+                let k = (t - Float(b.windUp)) / Float(b.impact - b.windUp)
+                let hand = th.base - SIMD2(-14, 92 * Self.snowUnit)
+                let toward: SIMD2<Float> = (th.hit - hand) * k
+                let arc = SIMD2<Float>(0, 90 * sin(Float.pi * k))
+                let p = hand + toward - arc
+                let s = 12 / (1 - 0.82 * k)
+                out.append(.sprite(Sprite(art: Art.snowball.rawValue, x: p.x, y: p.y, w: s, h: s, angle: k * 6)))
+            }
+        }
+    }
+
+    // MARK: Wishing star
+
+    private func stepWish(_ dt: Float) {
+        guard var w = wish else { return }
+        let t = now - w.t0
+        if t > Self.wishTime { wish = nil; return }
+        // The star crosses from 1 s to 3.4 s, shedding glitter that drifts down and twinkles.
+        if t > 1, t < 3.4, now - w.lastShed > 0.018 {
+            w.lastShed = now
+            let head = w.from + (w.to - w.from) * Float((t - 1) / 2.4)
+            w.glitter.append((head + SIMD2(Float.random(in: -8...8), Float.random(in: -8...8)),
+                              SIMD2(Float.random(in: -10...10), Float.random(in: 6...18)), now, Double.random(in: 4...7),
+                              Float.random(in: 7...15), Float.random(in: 0...6.28)))
+        }
+        for i in w.glitter.indices {
+            w.glitter[i].v.y += 3 * dt
+            w.glitter[i].p += w.glitter[i].v * dt
+        }
+        w.glitter.removeAll { now - $0.born > $0.life }
+        wish = w
+    }
+
+    private func wishItems(into out: inout [Item]) {
+        guard let w = wish else { return }
+        let t = Float(now - w.t0), T = Float(Self.wishTime)
+        let dark = 0.55 * max(0, min(1, t / 1.2, (T - t) / 2))
+        out.append(.shade(alpha: dark, rect: w.rect))
+        for g in w.glitter {                                            // twinkling dust
+            let age = Float(now - g.born), life = Float(g.life)
+            let a = max(0, min(1, age / 0.3, (life - age) / 1.5)) * (0.55 + 0.45 * sin(age * 7 + g.phase))
+            out.append(.sprite(Sprite(art: Art.sparkle.rawValue, x: g.p.x, y: g.p.y, w: g.size, h: g.size, angle: age * 0.8, alpha: a)))
+        }
+        if t > 1, t < 3.4 {                                             // the star and its trail
+            let k = (t - 1) / 2.4
+            let head = w.from + (w.to - w.from) * k
+            let dir = simd_normalize(w.to - w.from), len: Float = 400
+            let mid = head - dir * len / 2
+            let fade = min(1, k * 5, (1 - k) * 5)
+            out.append(.sprite(Sprite(art: Art.streak.rawValue, x: mid.x, y: mid.y, w: len, h: 28, angle: atan2(dir.y, dir.x), alpha: fade)))
+            out.append(.sprite(Sprite(art: Art.star.rawValue, x: head.x, y: head.y, w: 76, h: 76, angle: t * 2, alpha: fade)))
+        }
+        let text = max(0, min(1, (t - 2.6) / 1.4, (T - 0.8 - t) / 1.6))
+        if text > 0 {
+            out.append(.caption("Make a wish", x: Float(w.rect.midX), y: Float(w.rect.midY) - Float(w.rect.height) * 0.05, size: 52, alpha: text))
+        }
+    }
+
+    /// Where something resting on `key` at dx sits now, or nil if it should fall: the surface closed,
+    /// left, was flicked down, or jumped (zoom, full screen, another Space).
+    private func ride(_ key: SurfaceKey, _ dx: Float, from p: SIMD2<Float>, _ sp: Snowpack) -> SIMD2<Float>? {
+        guard let s = sp.surfaces.first(where: { $0.key == key }), s.vy < 700, let top = sp.snowTop(key, x: Float(s.x) + dx) else { return nil }
+        let at = SIMD2(Float(s.x) + dx, top)
+        return simd_length(at - p) < 150 ? at : nil
+    }
+
+    private func stepSnowmen(_ dt: Float, _ sp: Snowpack) {
+        let bottom = (sp.screens.map { Float($0.frame.maxY) }.max() ?? 0) + 60
+        let pointer = sp.pointer
+        let pointerV = pointer.flatMap { m in lastPointer.map { (m - $0) / max(dt, 0.001) } } ?? .zero
+        lastPointer = pointer
+        var i = 0
+        while i < snowmen.count {
+            var f = snowmen[i]
+            var keep = true
+            switch f.state {
+            case .standing(let key, let dx):
+                guard let at = ride(key, dx, from: f.p, sp) else { f.state = .falling; f.v = .zero; break }
+                f.p = at
+                if now >= f.nextWave { f.waveAt = now; f.nextWave = now + Double.random(in: 6...9) }
+                if now - f.born > Self.snowmanLife { f.state = .melting(now) }
+                // Pushed (after the guard, so the click that opened his gift can't): the pointer moving
+                // through one of his balls knocks them all off.
+                let pushed = now - f.born > Self.pushGuard && simd_length(pointerV) > 40 && pointer.map { m in
+                    Self.balls.contains { simd_length(m - (f.p - SIMD2(0, $0.up * Self.snowUnit))) < $0.r * Self.snowUnit + 4 } } == true
+                let tested = autoOpen.map { now - f.born > $0 + 3 } == true
+                if pushed || tested {
+                    topple(f, push: tested ? SIMD2(400, -60) : pointerV, key: key)
+                    keep = false
+                }
+            case .falling:
+                let prevY = f.p.y
+                f.v.y = min(f.v.y + Physics.gravity * dt, Physics.maxFall)
+                f.p += f.v * dt
+                if let hit = landing(x: f.p.x, from: prevY, to: f.p.y, target: nil, sp) {
+                    f.p.y = hit.y
+                    f.v = .zero
+                    f.state = .standing(hit.s.key, dx: f.p.x - Float(hit.s.x))
+                }
+            case .melting(let t0):
+                keep = now - t0 < 2.5
+            }
+            if f.p.y > bottom { keep = false }
+            if keep { snowmen[i] = f; i += 1 } else { snowmen.remove(at: i) }
+        }
+    }
+
+    /// The snowman's balls fly off with the push, tumbling; each shatters into snow where it lands.
+    private func topple(_ f: Snowman, push: SIMD2<Float>, key: SurfaceKey) {
+        let base = SIMD2(max(-400, min(400, push.x * 0.35)), max(-300, min(0, push.y * 0.35)))
+        let turn: Float = push.x >= 0 ? 1 : -1
+        for (k, b) in Self.balls.enumerated() {
+            let fk = Float(k)
+            pieces.append(Piece(art: b.art.rawValue, p: f.p - SIMD2(0, b.up * Self.snowUnit),
+                                v: base * (0.6 + 0.25 * fk) + SIMD2(Float.random(in: -40...40), -(60 + 50 * fk) + Float.random(in: -20...20)),
+                                size: b.image * Self.snowUnit, offset: SIMD2(0, b.offset * Self.snowUnit),
+                                spin: turn * Float.random(in: 2...6), radius: b.r * Self.snowUnit, snow: b.snow, key: key))
+        }
+    }
+
+    private func stepPieces(_ dt: Float, _ sp: Snowpack) {
+        let bottom = (sp.screens.map { Float($0.frame.maxY) }.max() ?? 0) + 60
+        var i = 0
+        while i < pieces.count {
+            var p = pieces[i]
+            var keep = true
+            let prevBottom = p.p.y + p.radius
+            p.v.y = min(p.v.y + Physics.gravity * dt, Physics.maxFall)
+            p.p += p.v * dt
+            p.angle += p.spin * dt
+            let b = p.p.y + p.radius                                   // shatters where it lands
+            if let hit = (p.key.flatMap { landing(x: p.p.x, from: prevBottom, to: b, target: $0, sp) }) ?? landing(x: p.p.x, from: prevBottom, to: b, target: nil, sp) {
+                sp.burst(x: p.p.x, y: hit.y - 2, mass: p.snow, speed: 0.45)
+                keep = false
+            }
+            if p.p.y > bottom { keep = false }
+            if keep { pieces[i] = p; i += 1 } else { pieces.remove(at: i) }
         }
     }
 
@@ -420,11 +809,13 @@ final class Visit {
     /// Everything to draw this frame, back to front.
     func items(into out: inout [Item]) {
         out.removeAll(keepingCapacity: true)
+        throwItems(into: &out)
         if let f = flight {
             let t = Float(now - f.t0)
             let flip = f.dir
             let sp = Self.pose(-1, t), sleighC = toGlobal(f, sp.center, t)
-            out.append(.sprite(Sprite(art: Art.sleigh.rawValue, x: sleighC.x, y: sleighC.y, w: flip * Self.sleighSize.x, h: Self.sleighSize.y,
+            let sleighArt = f.encore ? (Int(t * 3) % 2 == 0 ? Art.wave0 : Art.wave1).rawValue : Art.sleigh.rawValue
+            out.append(.sprite(Sprite(art: sleighArt, x: sleighC.x, y: sleighC.y, w: flip * Self.sleighSize.x, h: Self.sleighSize.y,
                                       angle: flip * sp.angle)))
             for far in [true, false] {
                 for (i, r) in Self.ropes.enumerated() where (r.1 == 0 || r.1 == 1) == far {
@@ -482,6 +873,23 @@ final class Visit {
                                           angle: k * 1.6, alpha: alpha, gift: resting)))
             }
         }
+        for f in snowmen {
+            var squash: Float = 1, alpha: Float = 1
+            if case .melting(let t0) = f.state { let k = Float(now - t0) / 2.5; squash = 1 - 0.6 * k; alpha = 1 - k }
+            let rest = f.state == .falling ? 0 : f.id
+            let w = now - f.waveAt, waving = w < 1.2 && Int(w * 6) % 2 == 0
+            for b in Self.balls {
+                let art = b.art == .snowMid0 && waving ? Art.snowMid1 : b.art
+                let c = f.p - SIMD2(0, (b.up - b.offset) * Self.snowUnit * squash)
+                out.append(.sprite(Sprite(art: art.rawValue, x: c.x, y: c.y, w: b.image.x * Self.snowUnit * squash, h: b.image.y * Self.snowUnit * squash,
+                                          alpha: max(0, alpha), gift: rest)))
+            }
+        }
+        for p in pieces {
+            let c = p.p + rotate(p.offset, p.angle)
+            out.append(.sprite(Sprite(art: p.art, x: c.x, y: c.y, w: p.size.x, h: p.size.y, angle: p.angle)))
+        }
+        wishItems(into: &out)
         for s in sparks {
             let k = Float(now - s.t0) / 0.8, size = 24 * Self.giftUnit * (1 - k) * 0.9
             out.append(.sprite(Sprite(art: Art.sparkle.rawValue, x: s.p.x, y: s.p.y, w: size, h: size, angle: k * 4, alpha: 1 - k * k)))

@@ -38,6 +38,9 @@ final class Snowpack {
     private var lastMouse: SIMD2<Float>?
     private var mouseWasDown = false
 
+    /// The blizzard surprise makes the piles grow faster (1 = normal).
+    var growthBoost: Float = 1
+
     /// Runs once per frame after the snow (Santa's visit).
     var afterFrame: ((CFTimeInterval) -> Void)?
 
@@ -290,7 +293,7 @@ final class Snowpack {
         for (si, s) in screens.enumerated() where s.landingRate > 0 {
             // Volume per landing chosen so exposed snow rises 10 pt in `fillTime` seconds.
             let volume = (10 / Physics.fillTime) * Float(s.frame.width) / s.landingRate
-            let expected = s.landingRate * dt * rateScale
+            let expected = s.landingRate * dt * rateScale * growthBoost
             var count = Int(expected)
             if Float.random(in: 0..<1) < expected - Float(count) { count += 1 }
             for _ in 0..<count {
@@ -362,6 +365,20 @@ final class Snowpack {
             if done { clumps.swapAt(i, clumps.count - 1); clumps.removeLast() } else { i += 1 }
         }
     }
+
+    // MARK: Gift surprises
+
+    /// A burst of snow from (x, y): lumps that fly out (scaled by `speed`) and land as a little drift.
+    func burst(x: Float, y: Float, mass: Float, speed: Float = 1) {
+        let n = 14
+        for _ in 0..<n {
+            addClump(x: x + Float.random(in: -6...6), y: y, vx: Float.random(in: -90...90) * speed, vy: Float.random(in: -260 ... -140) * speed,
+                     mass: mass / Float(n), gk: Float.random(in: 0.8...1.2))
+        }
+    }
+
+    /// The pointer where the mouse plow last saw it (global points), for the snowman's push.
+    var pointer: SIMD2<Float>? { lastMouse }
 
     // MARK: Queries (Santa's gifts)
 

@@ -11,7 +11,7 @@ import MetalKit
 
 
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
-private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float }   // 24 B, matches MSL
+private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1 }   // 24 B, matches MSL
 private struct Occ { var r: SIMD4<Float>; var depth: Float; var p0: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
 private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32 }   // 32 B
 
@@ -85,6 +85,11 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         set { uniforms.wind = newValue }
     }
 
+    /// The blizzard surprise, 0...1: heavy, windy flakes over the normal snow. Their buffer exists only
+    /// while a blizzard is on.
+    var blizzard: Float = 0
+    private var blizzardFlakes: (flakes: MTLBuffer, landed: MTLBuffer, count: Int)?
+
     // Scratch arrays reused every frame (no per-frame allocation).
     private var occ: [Occ] = []
     private var clumpData: [SIMD4<Float>] = []
@@ -123,6 +128,22 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         else { throw GPUError.unavailable("flake buffers") }
         memset(landed.contents(), 0, 4 * count)
         return (flakes, landed, count, rate)
+    }
+
+    /// Five times the normal snow, bigger and faster, none of it landing (the piles grow faster instead).
+    /// Stateless flakes like the rest: the GPU moves them, the CPU never touches them.
+    private static func makeBlizzard(device: MTLDevice, size: CGSize) -> (MTLBuffer, MTLBuffer, Int)? {
+        let count = max(1, Int(Float(size.width * size.height) / 4500 * 5))
+        let h = Float(size.height)
+        let data = (0..<count).map { _ -> Flake in
+            let depth = pow(Float.random(in: 0...1), 1.3)
+            return Flake(y0: Float.random(in: 0...h), size: 3 + 10 * depth, alpha: Float.random(in: 0.55...0.95), soft: 0.6,
+                         fall: 110 + 190 * depth + Float.random(in: 0...30), swayAmp: Float.random(in: 2...6),
+                         swayFreq: Float.random(in: 1.5...3), phase: Float.random(in: 0...(2 * .pi)), lands: 0)
+        }
+        guard let flakes = device.makeBuffer(bytes: data, length: MemoryLayout<Flake>.stride * count, options: .storageModeShared),
+              let landed = device.makeBuffer(length: 4 * count, options: .storageModeShared) else { return nil }
+        return (flakes, landed, count)
     }
 
     /// Change how much snow falls (rebuilds the flake buffer; returns the new landing rate).
@@ -202,6 +223,25 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         snowpack.maps[screenIndex].withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 2) }
         enc.setVertexBuffer(landed, offset: 0, index: 3)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
+
+        // 3b. The blizzard: its own flakes, blown hard sideways, faded in and out.
+        if blizzard > 0.01 {
+            if blizzardFlakes == nil, let made = Self.makeBlizzard(device: gpu.device, size: CGSize(width: CGFloat(uniforms.viewSize.x), height: CGFloat(uniforms.viewSize.y))) {
+                blizzardFlakes = (made.0, made.1, made.2)
+            }
+            if let b = blizzardFlakes {
+                var u = uniforms
+                u.wind += 240
+                u.fade = blizzard
+                enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setVertexBuffer(b.flakes, offset: 0, index: 0)
+                enc.setVertexBuffer(b.landed, offset: 0, index: 3)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: b.count)
+                enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            }
+        } else if blizzardFlakes != nil {
+            blizzardFlakes = nil                                       // over: free its buffer
+        }
 
         // 4. Clumps.
         clumpData.removeAll(keepingCapacity: true)

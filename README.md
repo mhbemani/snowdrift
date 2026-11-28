@@ -1,6 +1,6 @@
 # Snowdrift ❄️
 
-Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life. Now and then Santa flies over and leaves a gift on one of your windows.
+Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life. Now and then Santa flies over and parachutes a gift onto one of your windows; click it for a surprise.
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
@@ -17,7 +17,8 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M4 | Mouse pushes and compacts snow; slab physics, sideways friction, fading lumps | ✅ |
 | M5 | Menu bar settings, multiple monitors, pause rules | ✅ |
 | M6 | Packaged .app, launch at login, signed release | ✅ |
-| M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS · Windows in testing |
+| M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS 1.1 · Windows in progress |
+| M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, Santa's encore; a collection in the menu | ✅ macOS 1.1 · Windows in progress |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
@@ -36,7 +37,7 @@ The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sh
 - **Dock without permissions.** The Dock's platter is computed the way the Dock lays itself out: icon size and items give its natural width (59 pt per icon at size 55), and when that doesn't fit the screen minus 40 pt per side it shrinks to fit. Checked against four measured Docks on two displays (within 1 pt); it follows the Dock as apps launch, quit, or get pinned.
 - **A plow that only touches what it touches.** The cursor is a 10 pt circle following its real path; snow it passes through gathers into a gentle rounded hill that travels with it as its own layer (no eating or leaving bits of the snow under it). A full hill takes no more snow, and stops whole against a screen edge.
 - **Prediction.** Window positions are extrapolated to the moment the frame reaches the screen, so snow doesn't trail a dragged window.
-- **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation at full Retina sharpness (the snow draws at 1x) in a full-screen window that exists only while something moves; a resting gift lives in its own small window, and layers are only touched when the picture changed (it wiggles every ~5 s). Measured: a resting gift adds about 0.5% CPU in the app and nothing measurable in the window server. The art is one 512×632 sprite sheet: the team, the parachute, and gifts in four shapes (classic, big square, 2:1, 3:1) and six wrappings (ruby, frost, candy cane, starry night, kraft, pine); long ones hang at a slant and land flat. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
+- **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation at full Retina sharpness (the snow draws at 1x) in a full-screen window that exists only while something moves; a resting gift lives in its own small window, and layers are only touched when the picture changed (it wiggles every ~5 s). Profiled, a whole visit costs about 0.3% of one core (0.6% for the wishing star, the busiest moment), and a resting gift or snowman nothing measurable. The art is one 1024×824 sprite sheet, decoded when a visit starts and freed when it ends (memory goes back to idle): the team, the parachute, gifts in four shapes (classic, big square, 2:1, 3:1) and six wrappings (ruby, frost, candy cane, starry night, kraft, pine), and the surprises. Long gifts hang at a slant and land flat. The blizzard's extra flakes are stateless GPU particles like the rest and exist only while it lasts. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
 - **Zero cost when nobody's looking.** Drawing and window polling stop entirely while snow is off, the screen is locked, the screensaver runs or the displays sleep; Low Power Mode halves the frame rate.
 - **No permissions, no network.** Only window rectangles are read (no titles, no pixels), so it never asks for Screen Recording or Accessibility.
 
@@ -87,10 +88,23 @@ cd macos && swift run -c release Snowdrift
 | `--snowrate R` | pile growth speed multiplier (default 1; 20 to see piles fast) |
 | `--log` | print why snow leaves a window (tracking, slab breaking, sliding) |
 | `--santa S` | send Santa S seconds after start |
+| `--santa-every S` | a visit every S seconds, for testing |
+| `--surprise NAME` / `--surprise-cycle` | every gift brings that surprise (snowman, blizzard, snowball, wish, encore) / each in turn, for testing |
+| `--auto-open S` | landed gifts open themselves after S seconds (and snowmen get pushed over 3 s later), for testing |
 | `--snapshots D` | save what the Santa visit draws (windows as plain boxes) as PNGs in folder D every 0.2 s |
 | `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops, ropes sag, reindeer out of step) and exit |
 
-The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it), and clicking it pops it in a burst of glints. Santa never comes while an app is in full screen, and an unopened gift fades away after 10 minutes.
+The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
+
+**Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
+
+| Surprise | Odds | What happens |
+|---|---|---|
+| Round snowman | 30% | stands on the window and waves; after 2 s, push him with the mouse and his snowballs tumble off and shatter into snow; melts after 4 minutes |
+| Blizzard | 25% | 37 seconds of heavy, windy snow, five times as thick; piles grow fifty times as fast |
+| Snowball fight | 25% | a snowman on the Dock throws one at you: it splats on the glass, clings, slides down and drops into the snow; he stays |
+| Wishing star | 12% | the sky darkens, a star streaks across shedding glitter, and "Make a wish" fades in |
+| Santa's encore | 8% | he comes back for a second pass, waving |
 
 ## Code
 

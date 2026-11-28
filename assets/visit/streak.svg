@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="24" viewBox="0 0 320 24">
+  <!-- The wishing star's trail, fading out behind it (the head is at the right end). -->
+  <defs><linearGradient id="tail" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#FFE08A" stop-opacity="0"/><stop offset="0.75" stop-color="#FFE9A8" stop-opacity="0.5"/>
+    <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.95"/>
+  </linearGradient></defs>
+  <path d="M0 12 C120 10 240 6 316 9 C320 10 320 14 316 15 C240 18 120 14 0 12 Z" fill="url(#tail)"/>
+</svg>

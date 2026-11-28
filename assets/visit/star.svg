@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="-32 -32 64 64">
+  <!-- The wishing star's head: a soft glow round a bright four-point core. -->
+  <defs><radialGradient id="glow">
+    <stop offset="0" stop-color="#FFF6D6" stop-opacity="0.95"/><stop offset="0.35" stop-color="#FFE08A" stop-opacity="0.45"/>
+    <stop offset="1" stop-color="#FFE08A" stop-opacity="0"/>
+  </radialGradient></defs>
+  <circle r="32" fill="url(#glow)"/>
+  <path d="M0 -17 C1.6 -5 5 -1.6 17 0 C5 1.6 1.6 5 0 17 C-1.6 5 -5 1.6 -17 0 C-5 -1.6 -1.6 -5 0 -17 Z" fill="#FFFFFF"/>
+  <circle r="4" fill="#FFFFFF"/>
+</svg>

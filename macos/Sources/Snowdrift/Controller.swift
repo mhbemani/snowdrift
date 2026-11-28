@@ -44,6 +44,15 @@ final class Controller: NSObject {
         set { defaults.set(newValue, forKey: "santaVisits") }
     }
     private let visit = Visit()
+    /// The collection: gifts opened, and how often each surprise turned up.
+    private var giftsOpened: Int {
+        get { defaults.integer(forKey: "giftsOpened") }
+        set { defaults.set(newValue, forKey: "giftsOpened") }
+    }
+    private var finds: [String: Int] {
+        get { defaults.dictionary(forKey: "surpriseFinds") as? [String: Int] ?? [:] }
+        set { defaults.set(newValue, forKey: "surpriseFinds") }
+    }
     private lazy var visitView = VisitView(visit: visit)
     /// `--snapshots DIR`: the visit's layers (with windows as boxes) saved as PNGs every 0.2 s, for tests.
     var snapshotDir: String?
@@ -62,8 +71,14 @@ final class Controller: NSObject {
         super.init()
         statusItem.button?.image = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snowdrift")
         visit.enabled = santaVisits
-        visitView?.hideFromSharing = hideFromSharing
+        visitView.hideFromSharing = hideFromSharing
         snowpack.afterFrame = { [weak self] now in self?.visitFrame(now) }
+        visit.onSurprise = { [weak self] s in
+            guard let self else { return }
+            self.giftsOpened += 1
+            self.finds[s.rawValue, default: 0] += 1
+            self.buildMenu()
+        }
         try buildOverlays()
         buildMenu()
         observeSystem()
@@ -125,15 +140,25 @@ final class Controller: NSObject {
 
     private func visitFrame(_ now: CFTimeInterval) {
         visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
-        visitView?.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
+        let blizzard = visit.blizzard
+        for o in overlays where o.renderer.blizzard != blizzard { o.renderer.blizzard = blizzard }
+        snowpack.growthBoost = 1 + 49 * blizzard                      // piles grow 50x as fast at its height
+        visitView.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
         if let dir = snapshotDir, visit.isActive, now - lastSnapshot >= 0.2 {
             lastSnapshot = now
-            visitView?.snapshot(to: "\(dir)/visit-\(Int(now * 10)).png", surfaces: snowpack.surfaces, screens: snowpack.screens)
+            visitView.snapshot(to: "\(dir)/visit-\(Int(now * 10)).png", surfaces: snowpack.surfaces, screens: snowpack.screens)
         }
     }
 
     /// `--santa S`: a visit S seconds from now.
     func sendSanta(after seconds: Double) { visit.sendNow(at: CACurrentMediaTime() + seconds) }
+
+    /// `--surprise-cycle`, `--auto-open S`: gifts bring the surprises in turn / open themselves (tests).
+    func testSurprises(cycle: Bool, autoOpen: Double?, only: String?) {
+        visit.forcedSurprise = only.flatMap(Visit.Surprise.init(rawValue:))
+        visit.cycleSurprises = cycle
+        visit.autoOpen = autoOpen
+    }
 
     /// `--santa-every S`: a visit every S seconds (tests).
     func sendSanta(every seconds: Double) {
@@ -158,7 +183,7 @@ final class Controller: NSObject {
             if pauseReasons.contains(.off) { o.panel.orderOut(nil) } else { o.panel.orderFrontRegardless() }
         }
         tracker.setRunning(!paused)
-        if paused { visitView?.update(screens: snowpack.screens, hidden: true) }
+        if paused { visitView.update(screens: snowpack.screens, hidden: true) }
     }
 
     private func observeSystem() {
@@ -229,6 +254,17 @@ final class Controller: NSObject {
         santa.state = santaVisits ? .on : .off
         menu.addItem(santa)
         menu.addItem(item("Send Santa Now", #selector(sendSantaNow)))
+        // The collection: what the gifts have brought so far.
+        let opened = NSMenuItem(title: "Gifts Opened: \(giftsOpened)", action: nil, keyEquivalent: "")
+        let found = NSMenu()
+        for s in Visit.Surprise.allCases {
+            let n = finds[s.rawValue] ?? 0
+            let row = NSMenuItem(title: "\(Visit.surpriseNames[s] ?? s.rawValue)" + (n > 0 ? "  ×\(n)" : "  (not found yet)"), action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            found.addItem(row)
+        }
+        opened.submenu = found
+        menu.addItem(opened)
         let hide = item("Hide from Screen Sharing", #selector(toggleHide(_:)))
         hide.state = hideFromSharing ? .on : .off
         menu.addItem(hide)
@@ -306,7 +342,7 @@ final class Controller: NSObject {
 
     @objc private func toggleHide(_ sender: NSMenuItem) {
         hideFromSharing.toggle()
-        visitView?.hideFromSharing = hideFromSharing
+        visitView.hideFromSharing = hideFromSharing
         for o in overlays { o.panel.sharingType = hideFromSharing ? .none : .readOnly }
         buildMenu()
     }

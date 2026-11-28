@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="-24 -24 48 48">
+  <!-- A snowball in flight (snowball fight): packed, a little lumpy. -->
+  <g stroke="#1F3557" stroke-width="2.4" stroke-linejoin="round">
+    <path d="M17.9 6.3 Q16.2 12.1 11.7 15.4 Q7.3 18.8 3.4 18.8 Q-0.6 18.9 -7.4 16.1 Q-14.2 13.2 -15.9 8.3 Q-17.6 3.4 -17.6 -0.8 Q-17.6 -5.0 -15.0 -9.8 Q-12.4 -14.6 -8.6 -16.1 Q-4.7 -17.6 1.3 -18.2 Q7.4 -18.7 11.6 -13.7 Q15.8 -8.8 17.7 -4.1 Q19.6 0.6 17.9 6.3 Z" fill="#FFFFFF"/>
+  </g>
+  <path d="M14 6 C10 14 2 18 -6 17 C1 14 9 10 12 2 Z" fill="#DCE7F5"/>
+  <circle cx="-6" cy="-5" r="1.6" fill="#E4EDF8"/><circle cx="4" cy="-9" r="1.3" fill="#E4EDF8"/><circle cx="7" cy="3" r="1.5" fill="#E4EDF8"/>
+  <path d="M-11 -6 C-9 -11 -5 -14 0 -15" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+</svg>

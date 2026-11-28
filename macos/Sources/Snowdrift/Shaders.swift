@@ -6,7 +6,7 @@ let shaderSource = """
 using namespace metal;
 
 struct Flake { float y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands; };  // static
-struct Uniforms { float2 viewSize; float time; float wind; float dt; };
+struct Uniforms { float2 viewSize; float time; float wind; float dt; float fade; };   // fade: the blizzard's extra flakes
 struct VOut { float4 pos [[position]]; float2 uv; float alpha; float soft; };
 
 static float4 toNDC(float2 p, float2 viewSize) {          // points, y down -> clip space
@@ -63,7 +63,7 @@ vertex VOut flakeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     VOut o;
     float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;            // triangle-strip quad
     o.pos = fade > 0.0 ? toNDC(p + corner * f.size * 0.5, u.viewSize) : float4(2, 2, 2, 1);
-    o.uv = corner; o.alpha = f.alpha * fade; o.soft = f.soft;
+    o.uv = corner; o.alpha = f.alpha * fade * u.fade; o.soft = f.soft;
     return o;
 }
 

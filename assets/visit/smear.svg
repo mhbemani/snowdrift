@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="200" viewBox="0 0 160 200">
+  <!-- The faint wet trail a sliding splat leaves on the glass (snowball fight). -->
+  <defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.42"/>
+  </linearGradient></defs>
+  <path d="M38 0 C30 34 34 70 22 104 C14 136 30 176 62 194 C76 200 92 199 104 194 C134 178 146 138 136 104 C126 72 132 34 122 0 Z" fill="url(#fade)"/>
+  <path d="M56 40 C62 80 50 120 58 168 M104 56 C98 96 108 132 100 176" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="7" stroke-linecap="round"/>
+</svg>

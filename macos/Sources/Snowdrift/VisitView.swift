@@ -8,11 +8,16 @@ import QuartzCore
 /// blend every frame. Layers are only touched when the picture changed.
 @MainActor
 final class VisitView {
-    private let images: [CGImage]          // by Visit.Art
-    private let shaded: [CGImage]          // the deer frames, darker, for the far reindeer
+    /// The sprite sheet, cut up (by Visit.Art), and the deer frames darkened for the far reindeer.
+    /// Decoded when a visit starts and dropped when it ends: ~3.4 MB that otherwise sits idle for the
+    /// 20–45 minutes between visits.
+    private var images: [CGImage] = []
+    private var shaded: [CGImage] = []
     private var panels: [Int: (panel: NSPanel, root: CALayer)] = [:]
     private var spriteLayers: [Int: [CALayer]] = [:]
     private var ropeLayers: [Int: [CAShapeLayer]] = [:]
+    private var shadeLayers: [Int: CALayer] = [:]          // the wishing star's darkened sky
+    private var captionLayers: [Int: CATextLayer] = [:]
     private var buttons: [Int: GiftPanel] = [:]
     private struct GiftPanel { let panel: NSPanel; var frame: CGRect; let root: CALayer; var layers: [CALayer] = [] }
     private var items: [Visit.Item] = []
@@ -20,14 +25,17 @@ final class VisitView {
     private let visit: Visit
     var hideFromSharing = true { didSet { for p in panels.values { p.panel.sharingType = hideFromSharing ? .none : .readOnly } } }
 
-    init?(visit: Visit) {
+    init(visit: Visit) { self.visit = visit }
+
+    private func loadArt() -> Bool {
+        if !images.isEmpty { return true }
         guard let data = Data(base64Encoded: VisitAtlas.png), let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let atlas = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+              let atlas = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return false }
         let cut = VisitAtlas.rects.compactMap { atlas.cropping(to: $0) }
-        guard cut.count == VisitAtlas.rects.count else { return nil }
+        guard cut.count == VisitAtlas.rects.count else { return false }
         images = cut
         shaded = (1...3).map { Self.darken(cut[$0], by: 0.8) ?? cut[$0] }
-        self.visit = visit
+        return true
     }
 
     private static func darken(_ img: CGImage, by k: CGFloat) -> CGImage? {
@@ -45,8 +53,10 @@ final class VisitView {
     func update(screens: [ScreenInfo], hidden: Bool) {
         if hidden || !visit.isActive {
             if !panels.isEmpty || !buttons.isEmpty { tearDown() }
+            if !visit.isActive && !images.isEmpty { images = []; shaded = [] }   // the visit is over: free the art
             return
         }
+        guard loadArt() else { return }
         visit.items(into: &items)
         // A resting gift doesn't change for seconds (it only wiggles every ~5 s): don't touch the
         // layers then, so the window server doesn't recomposite an unchanged picture 60 times a second.
@@ -58,6 +68,7 @@ final class VisitView {
         }
         var used: [Int: (sprites: Int, ropes: Int)] = [:]
         var resting: [Int: [(z: Int, s: Visit.Sprite)]] = [:]
+        var shaded = Set<Int>(), captioned = Set<Int>()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (z, item) in items.enumerated() {
@@ -68,6 +79,31 @@ final class VisitView {
                 let n = used[si, default: (0, 0)].sprites
                 used[si, default: (0, 0)].sprites = n + 1
                 apply(s, to: spriteLayer(si, n, root), origin: screens[si].frame.origin, z: z)
+            case .shade(let alpha, let rect):
+                guard let si = screen(Float(rect.midX), Float(rect.midY)), let root = root(si, screens) else { continue }
+                used[si] = used[si] ?? (0, 0)
+                let l = shadeLayers[si] ?? { let l = CALayer(); l.backgroundColor = CGColor(red: 0.02, green: 0.04, blue: 0.1, alpha: 1); root.addSublayer(l); shadeLayers[si] = l; return l }()
+                l.frame = root.bounds
+                l.opacity = alpha
+                l.zPosition = CGFloat(z)
+                l.isHidden = false
+                shaded.insert(si)
+            case .caption(let text, let x, let y, let size, let alpha):
+                guard let si = screen(x, y), let root = root(si, screens) else { continue }
+                used[si] = used[si] ?? (0, 0)
+                let l = captionLayers[si] ?? { let l = CATextLayer(); l.alignmentMode = .center; l.contentsScale = 2; root.addSublayer(l); captionLayers[si] = l; return l }()
+                let base = NSFont.systemFont(ofSize: CGFloat(size), weight: .bold)
+                let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: CGFloat(size)) } ?? base
+                if (l.string as? NSAttributedString)?.string != text {
+                    let shadow = NSShadow(); shadow.shadowColor = NSColor(calibratedRed: 1, green: 0.85, blue: 0.5, alpha: 0.7); shadow.shadowBlurRadius = 14
+                    l.string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor(calibratedRed: 1, green: 0.96, blue: 0.88, alpha: 1), .shadow: shadow])
+                }
+                let o = screens[si].frame.origin
+                l.frame = CGRect(x: CGFloat(x) - o.x - 400, y: CGFloat(y) - o.y - CGFloat(size) * 0.75, width: 800, height: CGFloat(size) * 1.6)
+                l.opacity = alpha
+                l.zPosition = CGFloat(z)
+                l.isHidden = false
+                captioned.insert(si)
             case .rope(let r):
                 guard let si = screen(r.a.x, r.a.y), let root = root(si, screens) else { continue }
                 let n = used[si, default: (0, 0)].ropes
@@ -88,6 +124,8 @@ final class VisitView {
         // Hide what wasn't used this frame; drop panels for screens with nothing on them.
         for (si, layers) in spriteLayers { for l in layers.dropFirst(used[si]?.sprites ?? 0) { l.isHidden = true } }
         for (si, layers) in ropeLayers { for l in layers.dropFirst(used[si]?.ropes ?? 0) { l.isHidden = true } }
+        for (si, l) in shadeLayers where !shaded.contains(si) { l.isHidden = true }
+        for (si, l) in captionLayers where !captioned.contains(si) { l.isHidden = true }
         updateGifts(resting)
         CATransaction.commit()
         for si in panels.keys where used[si] == nil { closePanel(si) }
@@ -160,7 +198,7 @@ final class VisitView {
     private func closePanel(_ si: Int) {
         panels[si]?.panel.orderOut(nil)
         panels[si]?.panel.close()
-        panels[si] = nil; spriteLayers[si] = nil; ropeLayers[si] = nil
+        panels[si] = nil; spriteLayers[si] = nil; ropeLayers[si] = nil; shadeLayers[si] = nil; captionLayers[si] = nil
     }
 
     private func tearDown() {
@@ -201,28 +239,35 @@ final class VisitView {
         }
     }
 
-    // MARK: Resting gifts
+    // MARK: Resting gifts and snowmen
 
-    /// One small panel per resting gift: draws it (and its glint) and takes its clicks. Moves only
-    /// when the window under the gift moved.
+    /// One small panel per resting thing: draws it (a gift also takes its clicks). Moves only when the
+    /// window under it moved.
     private func updateGifts(_ sprites: [Int: [(z: Int, s: Visit.Sprite)]]) {
         guard let primary = NSScreen.screens.first else { return }
-        let live = visit.clickable
+        let live = visit.resting
         for id in buttons.keys where !live.contains(where: { $0.id == id }) {
             buttons[id]?.panel.orderOut(nil); buttons[id]?.panel.close(); buttons[id] = nil
         }
-        for (id, r) in live {
+        for (id, r, clicks) in live {
             let frame = CGRect(x: r.minX, y: primary.frame.height - r.maxY, width: r.width, height: r.height)
             if buttons[id] == nil {
-                let panel = Self.panel(frame, clicks: true, sharing: hideFromSharing)
-                let button = GiftButton(frame: CGRect(origin: .zero, size: frame.size))
-                button.onClick = { [weak self] in self?.visit.open(id) }
-                button.onHover = { [weak self] on in self?.visit.setHover(id, on) }
+                let panel = Self.panel(frame, clicks: clicks, sharing: hideFromSharing)
+                let view: NSView
+                if clicks {
+                    let button = GiftButton(frame: CGRect(origin: .zero, size: frame.size))
+                    button.onClick = { [weak self] in self?.visit.open(id) }
+                    button.onHover = { [weak self] on in self?.visit.setHover(id, on) }
+                    view = button
+                } else {
+                    view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+                    view.wantsLayer = true
+                }
                 let root = CALayer()                                   // y down, as in `root(_:_:)`
-                root.frame = button.bounds
+                root.frame = view.bounds
                 root.isGeometryFlipped = true
-                button.layer?.addSublayer(root)
-                panel.contentView = button
+                view.layer?.addSublayer(root)
+                panel.contentView = view
                 panel.orderFrontRegardless()
                 buttons[id] = GiftPanel(panel: panel, frame: frame, root: root)
             } else if let b = buttons[id], abs(b.frame.minX - frame.minX) > 0.5 || abs(b.frame.minY - frame.minY) > 0.5 {
