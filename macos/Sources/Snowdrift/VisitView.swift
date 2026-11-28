@@ -2,9 +2,10 @@ import AppKit
 import QuartzCore
 
 /// Draws `Visit` with Core Animation at full Retina sharpness (the snow overlay draws at 1x, which
-/// would blur the sprites' outlines). A click-through panel exists per screen only while something
-/// is on it, so between visits this costs nothing. Each landed gift gets a tiny panel of its own that
-/// takes clicks; everything else stays click-through.
+/// would blur the sprites' outlines). A full-screen, click-through panel exists per screen only while
+/// something moves on it (the team, a falling gift, glints). A resting gift is drawn in its own small
+/// panel, which also takes its clicks, so it doesn't keep a full-screen layer for the window server to
+/// blend every frame. Layers are only touched when the picture changed.
 @MainActor
 final class VisitView {
     private let images: [CGImage]          // by Visit.Art
@@ -12,8 +13,10 @@ final class VisitView {
     private var panels: [Int: (panel: NSPanel, root: CALayer)] = [:]
     private var spriteLayers: [Int: [CALayer]] = [:]
     private var ropeLayers: [Int: [CAShapeLayer]] = [:]
-    private var buttons: [Int: (panel: NSPanel, rect: CGRect)] = [:]
+    private var buttons: [Int: GiftPanel] = [:]
+    private struct GiftPanel { let panel: NSPanel; var frame: CGRect; let root: CALayer; var layers: [CALayer] = [] }
     private var items: [Visit.Item] = []
+    private var drawn: [Visit.Item] = []          // what the layers show now
     private let visit: Visit
     var hideFromSharing = true { didSet { for p in panels.values { p.panel.sharingType = hideFromSharing ? .none : .readOnly } } }
 
@@ -45,31 +48,26 @@ final class VisitView {
             return
         }
         visit.items(into: &items)
+        // A resting gift doesn't change for seconds (it only wiggles every ~5 s): don't touch the
+        // layers then, so the window server doesn't recomposite an unchanged picture 60 times a second.
+        if items == drawn && !(panels.isEmpty && buttons.isEmpty) { return }
+        drawn = items
         // Which screen each item is on (by its centre).
         func screen(_ x: Float, _ y: Float) -> Int? {
             screens.firstIndex { $0.frame.insetBy(dx: -200, dy: -200).contains(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
         }
         var used: [Int: (sprites: Int, ropes: Int)] = [:]
+        var resting: [Int: [(z: Int, s: Visit.Sprite)]] = [:]
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (z, item) in items.enumerated() {
             switch item {
             case .sprite(let s):
+                if s.gift > 0 { resting[s.gift, default: []].append((z, s)); continue }
                 guard let si = screen(s.x, s.y), let root = root(si, screens) else { continue }
                 let n = used[si, default: (0, 0)].sprites
                 used[si, default: (0, 0)].sprites = n + 1
-                let layer = spriteLayer(si, n, root)
-                let img = s.shade < 1 && (1...3).contains(s.art.rawValue) ? shaded[s.art.rawValue - 1] : images[s.art.rawValue]
-                if layer.contents == nil || (layer.contents as! CGImage) !== img { layer.contents = img }
-                let o = screens[si].frame.origin
-                layer.bounds = CGRect(x: 0, y: 0, width: CGFloat(abs(s.w)), height: CGFloat(s.h))
-                layer.position = CGPoint(x: CGFloat(s.x) - o.x, y: CGFloat(s.y) - o.y)
-                var t = CATransform3DMakeRotation(CGFloat(s.angle), 0, 0, 1)
-                if s.w < 0 { t = CATransform3DScale(t, -1, 1, 1) }
-                layer.transform = t
-                layer.opacity = s.alpha
-                layer.zPosition = CGFloat(z)
-                layer.isHidden = false
+                apply(s, to: spriteLayer(si, n, root), origin: screens[si].frame.origin, z: z)
             case .rope(let r):
                 guard let si = screen(r.a.x, r.a.y), let root = root(si, screens) else { continue }
                 let n = used[si, default: (0, 0)].ropes
@@ -90,9 +88,31 @@ final class VisitView {
         // Hide what wasn't used this frame; drop panels for screens with nothing on them.
         for (si, layers) in spriteLayers { for l in layers.dropFirst(used[si]?.sprites ?? 0) { l.isHidden = true } }
         for (si, layers) in ropeLayers { for l in layers.dropFirst(used[si]?.ropes ?? 0) { l.isHidden = true } }
+        updateGifts(resting)
         CATransaction.commit()
         for si in panels.keys where used[si] == nil { closePanel(si) }
-        updateButtons(screens)
+    }
+
+    private func apply(_ s: Visit.Sprite, to layer: CALayer, origin o: CGPoint, z: Int) {
+        let img = s.shade < 1 && (1...3).contains(s.art) ? shaded[s.art - 1] : images[s.art]
+        if layer.contents == nil || (layer.contents as! CGImage) !== img { layer.contents = img }
+        layer.bounds = CGRect(x: 0, y: 0, width: CGFloat(abs(s.w)), height: CGFloat(s.h))
+        layer.position = CGPoint(x: CGFloat(s.x) - o.x, y: CGFloat(s.y) - o.y)
+        var t = CATransform3DMakeRotation(CGFloat(s.angle), 0, 0, 1)
+        if s.w < 0 { t = CATransform3DScale(t, -1, 1, 1) }
+        layer.transform = t
+        layer.opacity = s.alpha
+        layer.zPosition = CGFloat(z)
+        layer.isHidden = false
+    }
+
+    private static func spriteLayer(in root: CALayer) -> CALayer {
+        let l = CALayer()
+        l.contentsGravity = .resize
+        l.contentsScale = 2
+        l.minificationFilter = .trilinear
+        root.addSublayer(l)
+        return l
     }
 
     private func root(_ si: Int, _ screens: [ScreenInfo]) -> CALayer? {
@@ -119,14 +139,7 @@ final class VisitView {
 
     private func spriteLayer(_ si: Int, _ n: Int, _ root: CALayer) -> CALayer {
         var list = spriteLayers[si, default: []]
-        while list.count <= n {
-            let l = CALayer()
-            l.contentsGravity = .resize
-            l.contentsScale = 2
-            l.minificationFilter = .trilinear
-            root.addSublayer(l)
-            list.append(l)
-        }
+        while list.count <= n { list.append(Self.spriteLayer(in: root)) }
         spriteLayers[si] = list
         return list[n]
     }
@@ -151,6 +164,7 @@ final class VisitView {
     }
 
     private func tearDown() {
+        drawn = []
         for si in Array(panels.keys) { closePanel(si) }
         for b in buttons.values { b.panel.orderOut(nil); b.panel.close() }
         buttons = [:]
@@ -162,9 +176,10 @@ final class VisitView {
     /// screen shows, flips included) over the surfaces (windows as cream boxes) into a PNG, without
     /// capturing anything else on screen.
     func snapshot(to path: String, surfaces: [Surface], screens: [ScreenInfo]) {
-        for (si, p) in panels {
-            guard let host = p.panel.contentView?.layer, screens.indices.contains(si) else { continue }
+        for si in screens.indices {
             let f = screens[si].frame
+            let gifts = buttons.values.filter { f.contains(CGPoint(x: $0.frame.midX, y: (NSScreen.screens.first?.frame.height ?? 0) - $0.frame.midY)) }
+            guard panels[si] != nil || !gifts.isEmpty else { continue }
             guard let ctx = CGContext(data: nil, width: Int(f.width), height: Int(f.height), bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
             ctx.setFillColor(CGColor(red: 0.13, green: 0.19, blue: 0.31, alpha: 1))
@@ -173,16 +188,24 @@ final class VisitView {
                 ctx.setFillColor(CGColor(red: 0.98, green: 0.95, blue: 0.91, alpha: 1))
                 ctx.fill(CGRect(x: s.x - f.minX, y: f.height - (s.y - f.minY) - s.height, width: s.width, height: s.height))
             }
-            host.render(in: ctx)
+            panels[si]?.panel.contentView?.layer?.render(in: ctx)
+            for g in gifts {                                            // Cocoa frame → this screen's y-up image
+                ctx.saveGState()
+                ctx.translateBy(x: g.frame.minX - f.minX, y: g.frame.minY - ((NSScreen.screens.first?.frame.height ?? 0) - f.maxY))
+                g.panel.contentView?.layer?.render(in: ctx)
+                ctx.restoreGState()
+            }
             guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else { continue }
             CGImageDestinationAddImage(dest, img, nil)
             CGImageDestinationFinalize(dest)
         }
     }
 
-    // MARK: Gift buttons
+    // MARK: Resting gifts
 
-    private func updateButtons(_ screens: [ScreenInfo]) {
+    /// One small panel per resting gift: draws it (and its glint) and takes its clicks. Moves only
+    /// when the window under the gift moved.
+    private func updateGifts(_ sprites: [Int: [(z: Int, s: Visit.Sprite)]]) {
         guard let primary = NSScreen.screens.first else { return }
         let live = visit.clickable
         for id in buttons.keys where !live.contains(where: { $0.id == id }) {
@@ -190,20 +213,28 @@ final class VisitView {
         }
         for (id, r) in live {
             let frame = CGRect(x: r.minX, y: primary.frame.height - r.maxY, width: r.width, height: r.height)
-            if let b = buttons[id] {
-                if abs(b.rect.minX - frame.minX) > 0.5 || abs(b.rect.minY - frame.minY) > 0.5 {
-                    b.panel.setFrameOrigin(frame.origin)              // only when the window under it moved
-                    buttons[id]!.rect = frame
-                }
-            } else {
+            if buttons[id] == nil {
                 let panel = Self.panel(frame, clicks: true, sharing: hideFromSharing)
                 let button = GiftButton(frame: CGRect(origin: .zero, size: frame.size))
                 button.onClick = { [weak self] in self?.visit.open(id) }
                 button.onHover = { [weak self] on in self?.visit.setHover(id, on) }
+                let root = CALayer()                                   // y down, as in `root(_:_:)`
+                root.frame = button.bounds
+                root.isGeometryFlipped = true
+                button.layer?.addSublayer(root)
                 panel.contentView = button
                 panel.orderFrontRegardless()
-                buttons[id] = (panel, frame)
+                buttons[id] = GiftPanel(panel: panel, frame: frame, root: root)
+            } else if let b = buttons[id], abs(b.frame.minX - frame.minX) > 0.5 || abs(b.frame.minY - frame.minY) > 0.5 {
+                b.panel.setFrameOrigin(frame.origin)
+                buttons[id]!.frame = frame
             }
+            guard var b = buttons[id] else { continue }
+            let mine = sprites[id] ?? []
+            while b.layers.count < mine.count { b.layers.append(Self.spriteLayer(in: b.root)) }
+            for (n, item) in mine.enumerated() { apply(item.s, to: b.layers[n], origin: r.origin, z: item.z) }
+            for l in b.layers.dropFirst(mine.count) { l.isHidden = true }
+            buttons[id] = b
         }
     }
 

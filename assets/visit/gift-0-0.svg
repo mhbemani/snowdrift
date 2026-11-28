@@ -3,9 +3,13 @@
   <g stroke="#1F3557" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.4">
     <path d="M24 13 C17 3 8 5 10 11 C11 15 18 15 24 13 Z" fill="#F2B84B"/>
     <path d="M24 13 C31 3 40 5 38 11 C37 15 30 15 24 13 Z" fill="#F2B84B"/>
-    <rect x="8" y="23" width="32" height="23" rx="3" fill="#D8453E"/>
+    <rect x="8" y="23" width="32" height="23" rx="3" fill="#D8453E" stroke="none"/>
+    
     <path d="M10 41 H38" fill="none" stroke="#B5332F" stroke-width="3"/>
-    <rect x="5" y="15" width="38" height="10" rx="3" fill="#D8453E"/>
+    <rect x="8" y="23" width="32" height="23" rx="3" fill="none"/>
+    <rect x="5" y="15" width="38" height="10" rx="3" fill="#D8453E" stroke="none"/>
+    
+    <rect x="5" y="15" width="38" height="10" rx="3" fill="none"/>
     <path d="M24 15.5 V45.5" fill="none" stroke-width="8"/>
     <path d="M24 15.5 V45.5" fill="none" stroke="#F2B84B" stroke-width="4.4"/>
     <path d="M24 13 C22 16 19 19 16 20 M24 13 C26 16 29 19 32 20" fill="none" stroke-width="2.4"/>

@@ -6,7 +6,8 @@
 import AppKit
 
 let pxPerUnit: CGFloat = 1.2
-let names = ["sleigh", "reindeer-0", "reindeer-1", "reindeer-2", "parachute", "gift-0", "gift-1", "gift-2", "sparkle"]
+let names = ["sleigh", "reindeer-0", "reindeer-1", "reindeer-2", "parachute", "sparkle"]
+    + (0..<4).flatMap { s in (0..<6).map { "gift-\(s)-\($0)" } }      // shape × wrapping
 let pad = 2, atlasW = 512
 
 struct Entry { let name: String; let image: NSImage; let w: Int; let h: Int; var x = 0, y = 0 }

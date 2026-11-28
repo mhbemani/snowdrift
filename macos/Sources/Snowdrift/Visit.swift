@@ -9,21 +9,24 @@ import simd
 /// float operations per frame for ~10 sprites and 4 ropes.
 @MainActor
 final class Visit {
-    /// Atlas order (VisitAtlas.rects).
-    enum Art: Int { case sleigh, deer0, deer1, deer2, parachute, gift0, gift1, gift2, sparkle }
+    /// Atlas order (VisitAtlas.rects); the gifts follow, shape × wrapping (`giftArt`).
+    enum Art: Int { case sleigh, deer0, deer1, deer2, parachute, sparkle, gift }
+    static let wrappings = 6                            // ruby, frost, candy cane, starry night, kraft, pine (make.py)
+    static func giftArt(_ shape: Int, _ wrap: Int) -> Int { Art.gift.rawValue + shape * wrappings + wrap }
 
-    struct Sprite {
-        var art: Art
+    struct Sprite: Equatable {
+        var art: Int                         // atlas index
         var x: Float, y: Float               // centre, global points
         var w: Float, h: Float               // negative w = mirrored (flying left)
         var angle: Float = 0                 // radians, clockwise (y down)
         var alpha: Float = 1
         var shade: Float = 1                 // < 1 darkens (the far reindeer of a pair)
         var depth: Float = 0                 // Windows draws by depth; 0 = in front of everything
+        var gift = 0                         // a resting gift's id: drawn in that gift's own small window
     }
     /// A rope as a quadratic curve a → b, bent toward c.
-    struct Rope { var a, c, b: SIMD2<Float>; var far: Bool }
-    enum Item { case sprite(Sprite), rope(Rope) }
+    struct Rope: Equatable { var a, c, b: SIMD2<Float>; var far: Bool }
+    enum Item: Equatable { case sprite(Sprite), rope(Rope) }
 
     // MARK: Tunables
 
@@ -70,10 +73,16 @@ final class Visit {
     private static let pullDelay: Float = 0.3                          // of a stride
     private static let gallop = [0, 1, 2, 1]                           // frames, 4 per stride
     // Gift geometry (points): bottom of the box → bow knot → canopy top.
-    private static let giftSize = SIMD2<Float>(48, 50) * giftUnit
-    private static let chuteSize = SIMD2<Float>(72, 66) * giftUnit
-    private static let knotAboveBottom: Float = (50 - 13) * giftUnit
-    private static let canopyAboveKnot: Float = (62 - 4) * giftUnit
+    // Gift shapes, the image's size in SVG units: classic, big square, 2:1, 3:1 (make.py). Each has its
+    // bow knot 13 units from the top and the box's bottom 4 units above the image's bottom.
+    private static let giftShapes: [SIMD2<Float>] = [[48, 50], [60, 67], [72, 55], [94, 53]]
+    private static func giftSize(_ shape: Int) -> SIMD2<Float> { giftShapes[shape] * giftUnit }
+    private static func knotAboveBottom(_ shape: Int) -> Float { (giftShapes[shape].y - 17) * giftUnit }
+    private static func centreAboveBottom(_ shape: Int) -> Float { (giftShapes[shape].y / 2 - 4) * giftUnit }
+    /// Wider gifts get a bigger parachute.
+    private static func chuteSize(_ shape: Int) -> SIMD2<Float> { SIMD2<Float>(72, 66) * giftUnit * max(1, giftShapes[shape].x / 72) }
+    private static func canopyAboveKnot(_ shape: Int) -> Float { chuteSize(shape).y * 58 / 66 }
+    private static let margin: Float = 20                // around the gift's box: room for drift, the wiggle, the glint
 
     // MARK: State
 
@@ -91,7 +100,8 @@ final class Visit {
         enum State: Equatable { case floating, landed(SurfaceKey, dx: Float), falling, opening(Double), fading(Double) }
         var id: Int
         var state: State = .floating
-        var art: Art
+        var shape: Int, wrap: Int
+        var tilt: Float                      // how the box hangs under the parachute; it lands flat
         var p: SIMD2<Float>                  // bottom centre of the box
         var anchor: SIMD2<Float>             // canopy top while floating
         var v = SIMD2<Float>.zero
@@ -168,7 +178,7 @@ final class Visit {
         var spans: [ClosedRange<Float>] = []
         // Windows with some of their top exposed (the same test the snow uses), in stretches wide
         // enough for the gift plus drift room on both sides, kept on this screen.
-        let margin = Self.giftSize.x / 2 + 20
+        let margin = Self.giftSize(3).x / 2 + 20                      // room for the widest gift
         let windows: [(Surface, [ClosedRange<Float>])] = sp.surfaces.compactMap { w in
             guard case .window = w.key else { return nil }
             let open = sp.exposedSpans(w.key, screen: si).compactMap { r -> ClosedRange<Float>? in
@@ -273,10 +283,12 @@ final class Visit {
         if !f.dropped && f.dir * (sack.x - f.release) >= 0 {
             f.dropped = true
             if gifts.count < (testInterval == nil ? Self.maxGifts : 12) {       // tests: room for many drops
-                let arts: [Art] = [.gift0, .gift1, .gift2]
+                // Square gifts hang nearly level; long ones at a slant (not all the same way).
+                let shape = Int.random(in: 0..<Self.giftShapes.count)
+                let tilt = shape >= 2 ? Float.random(in: 0.15...0.4) * (Bool.random() ? 1 : -1) : Float.random(in: -0.06...0.06)
                 let p = sack + SIMD2(0, 18)
-                gifts.append(Gift(id: nextID, art: arts.randomElement()!, p: p,
-                                  anchor: p - SIMD2(0, Self.knotAboveBottom + Self.canopyAboveKnot),
+                gifts.append(Gift(id: nextID, shape: shape, wrap: Int.random(in: 0..<Self.wrappings), tilt: tilt, p: p,
+                                  anchor: p - SIMD2(0, Self.knotAboveBottom(shape) + Self.canopyAboveKnot(shape)),
                                   v: SIMD2(f.dir * Self.speed * Self.carry, 0), born: now, swayPhase: Float.random(in: 0...6.28), target: f.target, aim: f.dropX))
                 nextID += 1
             }
@@ -301,8 +313,13 @@ final class Visit {
                 g.v.x += (wind * Self.windPush - g.v.x) * min(1, Self.carryDecay * dt)   // the sleigh's push dies out; wind takes over
                 g.anchor += SIMD2(g.v.x, Self.floatSpeed) * dt
                 g.angle = 0.157 * sin(2 * .pi * age / 1.6 + g.swayPhase) * min(1, age / 0.6)   // ±9°
-                g.p = g.anchor + rotate(SIMD2(0, Self.knotAboveBottom + Self.canopyAboveKnot), g.angle)
-                if land(&g, sp, from: prevY) { g.chute = (g.anchor, g.angle, now) }
+                let knot = g.anchor + rotate(SIMD2(0, Self.canopyAboveKnot(g.shape)), g.angle)
+                g.p = knot + rotate(SIMD2(0, Self.knotAboveBottom(g.shape)), g.angle + g.tilt)
+                if land(&g, sp, from: prevY) {
+                    g.chute = (g.anchor, g.angle, now)
+                    g.angle += g.tilt                                     // touches down at its slant, then settles flat
+                    g.tilt = 0
+                }
             case .falling:
                 let prevY = g.p.y
                 g.v.y = min(g.v.y + Physics.gravity * dt, Physics.maxFall)
@@ -378,8 +395,8 @@ final class Visit {
     var clickable: [(id: Int, rect: CGRect)] {
         gifts.compactMap { g in
             guard case .landed = g.state, g.alpha > 0.5 else { return nil }
-            let s = Self.giftSize
-            return (g.id, CGRect(x: CGFloat(g.p.x - s.x / 2 - 3), y: CGFloat(g.p.y - s.y - 3), width: CGFloat(s.x + 6), height: CGFloat(s.y + 5)))
+            let s = Self.giftSize(g.shape), m = Self.margin
+            return (g.id, CGRect(x: CGFloat(g.p.x - s.x / 2 - m), y: CGFloat(g.p.y - s.y - m), width: CGFloat(s.x + 2 * m), height: CGFloat(s.y + m + 4)))
         }
     }
 
@@ -391,7 +408,7 @@ final class Visit {
     func open(_ id: Int) {
         guard let i = gifts.firstIndex(where: { $0.id == id }), case .landed = gifts[i].state else { return }
         gifts[i].state = .opening(now)
-        let c = gifts[i].p - SIMD2(0, Self.giftSize.y / 2)
+        let c = gifts[i].p - SIMD2(0, Self.centreAboveBottom(gifts[i].shape))
         for k in 0..<10 {
             let a = Float(k) / 10 * 2 * .pi + Float.random(in: -0.2...0.2)
             sparks.append(Spark(p: c, v: SIMD2(cos(a), sin(a) - 0.6) * Float.random(in: 110...200), t0: now))
@@ -407,7 +424,7 @@ final class Visit {
             let t = Float(now - f.t0)
             let flip = f.dir
             let sp = Self.pose(-1, t), sleighC = toGlobal(f, sp.center, t)
-            out.append(.sprite(Sprite(art: .sleigh, x: sleighC.x, y: sleighC.y, w: flip * Self.sleighSize.x, h: Self.sleighSize.y,
+            out.append(.sprite(Sprite(art: Art.sleigh.rawValue, x: sleighC.x, y: sleighC.y, w: flip * Self.sleighSize.x, h: Self.sleighSize.y,
                                       angle: flip * sp.angle)))
             for far in [true, false] {
                 for (i, r) in Self.ropes.enumerated() where (r.1 == 0 || r.1 == 1) == far {
@@ -417,29 +434,33 @@ final class Visit {
                 for (i, d) in Self.deer.enumerated() where d.far == far {
                     let frame = Self.gallopFrame(i, t)
                     let p = Self.pose(i, t), c = toGlobal(f, p.center, t)
-                    out.append(.sprite(Sprite(art: Art(rawValue: Art.deer0.rawValue + frame)!, x: c.x, y: c.y,
+                    out.append(.sprite(Sprite(art: Art.deer0.rawValue + frame, x: c.x, y: c.y,
                                               w: flip * Self.deerSize.x, h: Self.deerSize.y, angle: flip * p.angle, shade: far ? 0.8 : 1)))
                 }
             }
         }
         for g in gifts {
+            let size = Self.giftSize(g.shape), chute = Self.chuteSize(g.shape), up = Self.centreAboveBottom(g.shape)
             if let c = g.chute {                                       // folding away after landing
                 let k = Float(now - c.t0) / 0.45
-                let center = c.anchor + rotate(SIMD2(0, Self.chuteSize.y / 2), c.angle)
-                out.append(.sprite(Sprite(art: .parachute, x: center.x, y: center.y + Self.chuteSize.y * 0.35 * k,
-                                          w: Self.chuteSize.x, h: Self.chuteSize.y * (1 - 0.7 * k), angle: c.angle, alpha: 1 - k)))
+                let center = c.anchor + rotate(SIMD2(0, chute.y / 2), c.angle)
+                out.append(.sprite(Sprite(art: Art.parachute.rawValue, x: center.x, y: center.y + chute.y * 0.35 * k,
+                                          w: chute.x, h: chute.y * (1 - 0.7 * k), angle: c.angle, alpha: 1 - k)))
             }
             var scale: Float = g.hover ? 1.1 : 1
             var alpha = g.alpha
             var angle = g.angle
             var depth: Float = 0
+            var resting = 0
             switch g.state {
             case .floating:
                 let open = min(1, Float(now - g.born) / 0.3)            // the canopy pops open
-                let center = g.anchor + rotate(SIMD2(0, Self.chuteSize.y / 2), g.angle)
-                out.append(.sprite(Sprite(art: .parachute, x: center.x, y: center.y, w: Self.chuteSize.x * open,
-                                          h: Self.chuteSize.y * open, angle: g.angle)))
+                let center = g.anchor + rotate(SIMD2(0, chute.y / 2), g.angle)
+                out.append(.sprite(Sprite(art: Art.parachute.rawValue, x: center.x, y: center.y, w: chute.x * open,
+                                          h: chute.y * open, angle: g.angle)))
+                angle += g.tilt
             case .landed:
+                resting = g.id
                 let w = Float(now - g.wiggleAt)
                 if w < 0.7 { angle += 0.17 * sin(w * 2 * .pi * 3.3) * exp(-w * 4) }
                 depth = 0.5
@@ -451,18 +472,19 @@ final class Visit {
             }
             guard alpha > 0.01 else { continue }
             // The box pivots on its bottom centre.
-            let c = g.p + rotate(SIMD2(0, -Self.giftSize.y / 2 * scale), angle)
-            out.append(.sprite(Sprite(art: g.art, x: c.x, y: c.y, w: Self.giftSize.x * scale, h: Self.giftSize.y * scale,
-                                      angle: angle, alpha: alpha, depth: depth)))
-            if case .landed = g.state, now - g.wiggleAt < 0.5 {            // a glint at the bow
-                let k = Float(now - g.wiggleAt) / 0.5, size = 24 * Self.giftUnit * sin(.pi * k)
-                out.append(.sprite(Sprite(art: .sparkle, x: g.p.x + 11, y: g.p.y - Self.giftSize.y - 2, w: size, h: size,
-                                          angle: k * 1.6, alpha: alpha)))
+            let c = g.p + rotate(SIMD2(0, -up * scale), angle)
+            out.append(.sprite(Sprite(art: Self.giftArt(g.shape, g.wrap), x: c.x, y: c.y, w: size.x * scale, h: size.y * scale,
+                                      angle: angle, alpha: alpha, depth: depth, gift: resting)))
+            if resting > 0, now - g.wiggleAt < 0.5 {                       // a glint at the bow
+                let k = Float(now - g.wiggleAt) / 0.5, glint = 24 * Self.giftUnit * sin(.pi * k)
+                let at = g.p + rotate(SIMD2(6, -Self.knotAboveBottom(g.shape) - 4), angle)
+                out.append(.sprite(Sprite(art: Art.sparkle.rawValue, x: at.x, y: at.y, w: glint, h: glint,
+                                          angle: k * 1.6, alpha: alpha, gift: resting)))
             }
         }
         for s in sparks {
             let k = Float(now - s.t0) / 0.8, size = 24 * Self.giftUnit * (1 - k) * 0.9
-            out.append(.sprite(Sprite(art: .sparkle, x: s.p.x, y: s.p.y, w: size, h: size, angle: k * 4, alpha: 1 - k * k)))
+            out.append(.sprite(Sprite(art: Art.sparkle.rawValue, x: s.p.x, y: s.p.y, w: size, h: size, angle: k * 4, alpha: 1 - k * k)))
         }
     }
 }
