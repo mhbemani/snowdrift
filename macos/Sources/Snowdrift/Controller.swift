@@ -39,6 +39,16 @@ final class Controller: NSObject {
         get { Wind(rawValue: defaults.object(forKey: "wind") as? Int ?? 1) ?? .breeze }
         set { defaults.set(newValue.rawValue, forKey: "wind") }
     }
+    private var santaVisits: Bool {
+        get { defaults.object(forKey: "santaVisits") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "santaVisits") }
+    }
+    private let visit = Visit()
+    private lazy var visitView = VisitView(visit: visit)
+    /// `--snapshots DIR`: the visit's layers (with windows as boxes) saved as PNGs every 0.2 s, for tests.
+    var snapshotDir: String?
+    private var lastSnapshot: CFTimeInterval = 0
+
     /// Keep the snow out of screen shares and recordings (on by default).
     private var hideFromSharing: Bool {
         get { defaults.object(forKey: "hideFromSharing") as? Bool ?? true }
@@ -51,6 +61,9 @@ final class Controller: NSObject {
         self.baseFPS = fps; self.screens = screens
         super.init()
         statusItem.button?.image = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snowdrift")
+        visit.enabled = santaVisits
+        visitView?.hideFromSharing = hideFromSharing
+        snowpack.afterFrame = { [weak self] now in self?.visitFrame(now) }
         try buildOverlays()
         buildMenu()
         observeSystem()
@@ -108,6 +121,26 @@ final class Controller: NSObject {
         return (panel, view, renderer)
     }
 
+    // MARK: Santa's visit
+
+    private func visitFrame(_ now: CFTimeInterval) {
+        visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
+        visitView?.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
+        if let dir = snapshotDir, visit.isActive, now - lastSnapshot >= 0.2 {
+            lastSnapshot = now
+            visitView?.snapshot(to: "\(dir)/visit-\(Int(now * 10)).png", surfaces: snowpack.surfaces, screens: snowpack.screens)
+        }
+    }
+
+    /// `--santa S`: a visit S seconds from now.
+    func sendSanta(after seconds: Double) { visit.sendNow(at: CACurrentMediaTime() + seconds) }
+
+    /// `--santa-every S`: a visit every S seconds (tests).
+    func sendSanta(every seconds: Double) {
+        visit.testInterval = seconds
+        sendSanta(after: seconds)
+    }
+
     // MARK: Pause rules
 
     private var currentFPS: Int { ProcessInfo.processInfo.isLowPowerModeEnabled ? min(baseFPS, 30) : baseFPS }
@@ -125,6 +158,7 @@ final class Controller: NSObject {
             if pauseReasons.contains(.off) { o.panel.orderOut(nil) } else { o.panel.orderFrontRegardless() }
         }
         tracker.setRunning(!paused)
+        if paused { visitView?.update(screens: snowpack.screens, hidden: true) }
     }
 
     private func observeSystem() {
@@ -191,6 +225,10 @@ final class Controller: NSObject {
         menu.addItem(submenu("Snowfall", Snowfall.allCases.map { ($0.title, $0.rawValue, $0 == snowfall) }, #selector(pickSnowfall(_:))))
         menu.addItem(submenu("Wind", Wind.allCases.map { ($0.title, $0.rawValue, $0 == wind) }, #selector(pickWind(_:))))
         menu.addItem(item("Clear All Snow", #selector(clearSnow)))
+        let santa = item("Santa Visits", #selector(toggleSanta(_:)))
+        santa.state = santaVisits ? .on : .off
+        menu.addItem(santa)
+        menu.addItem(item("Send Santa Now", #selector(sendSantaNow)))
         let hide = item("Hide from Screen Sharing", #selector(toggleHide(_:)))
         hide.state = hideFromSharing ? .on : .off
         menu.addItem(hide)
@@ -245,6 +283,14 @@ final class Controller: NSObject {
 
     @objc private func clearSnow() { snowpack.clearAll() }
 
+    @objc private func toggleSanta(_ sender: NSMenuItem) {
+        santaVisits.toggle()
+        visit.enabled = santaVisits
+        buildMenu()
+    }
+
+    @objc private func sendSantaNow() { visit.sendNow(at: CACurrentMediaTime() + 1) }
+
     /// Registers / removes Snowdrift as a login item (macOS shows it in System Settings → General →
     /// Login Items, where it can also be turned off).
     @objc private func toggleLogin(_ sender: NSMenuItem) {
@@ -260,6 +306,7 @@ final class Controller: NSObject {
 
     @objc private func toggleHide(_ sender: NSMenuItem) {
         hideFromSharing.toggle()
+        visitView?.hideFromSharing = hideFromSharing
         for o in overlays { o.panel.sharingType = hideFromSharing ? .none : .readOnly }
         buildMenu()
     }

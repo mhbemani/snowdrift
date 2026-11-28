@@ -154,5 +154,29 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     if lump.alpha < 0.999 { fail.append("lump: not fully visible at start") }
     lump.fallen = 300
     if lump.alpha > 0.001 { fail.append("lump: still visible at its reach") }
+
+    // 9. Santa's ropes: taut (no sag) at or past their length, sagging more as the ends close in.
+    if Visit.ropeSag(distance: 100, length: 100) != 0 || Visit.ropeSag(distance: 120, length: 100) != 0 { fail.append("rope: sags while taut") }
+    let (s95, s80) = (Visit.ropeSag(distance: 95, length: 100), Visit.ropeSag(distance: 80, length: 100))
+    if !(s95 > 0 && s80 > s95) { fail.append("rope: sag \(s95) at 95%, \(s80) at 80% of its length") }
+
+    // 10. The reindeer don't gallop in lockstep: over 20 s, all four show the same frame less than
+    //     40% of the time (in lockstep it would be 100%).
+    var same = 0
+    for k in 0..<1200 {
+        let t = Float(k) / 60
+        if Set((0..<4).map { Visit.gallopFrame($0, t) }).count == 1 { same += 1 }
+    }
+    if same > 480 { fail.append("gallop: all four reindeer in step \(same * 100 / 1200)% of the time") }
+
+    // 11. Reindeer bodies follow their stride: nose up while climbing after the push-off, nose down
+    //     coming in to land (tilt is clockwise, so nose up is negative facing right).
+    var (climbs, lands, wrong) = (0, 0, 0)
+    for k in 0..<600 {
+        let t = Float(k) / 60, st = Visit.stride(0, t), angle = Visit.pose(0, t).angle
+        if (0.05...0.2).contains(st) { climbs += 1; if angle >= 0 { wrong += 1 } }
+        if (0.55...0.7).contains(st) { lands += 1; if angle <= 0 { wrong += 1 } }
+    }
+    if climbs == 0 || lands == 0 || wrong > 0 { fail.append("stride: body tilt wrong in \(wrong) of \(climbs + lands) samples") }
     return fail
 }

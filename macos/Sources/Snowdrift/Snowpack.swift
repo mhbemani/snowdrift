@@ -23,6 +23,8 @@ final class Snowpack {
     private(set) var piles: [SurfaceKey: Pile] = [:]
     private(set) var clumps: [Clump] = []
     private(set) var dockRect: CGRect?
+    /// Screens with an app in full screen (no Santa visits there).
+    private(set) var fullScreen: Set<Int> = []
     /// Per screen, screen-local: [0, mapSize) = top of the first surface below (landing flakes stop),
     /// [mapSize, 2*mapSize) = ground top (all flakes stop).
     private(set) var maps: [[Float]] = []
@@ -35,6 +37,9 @@ final class Snowpack {
     private var mapsDirty = true
     private var lastMouse: SIMD2<Float>?
     private var mouseWasDown = false
+
+    /// Runs once per frame after the snow (Santa's visit).
+    var afterFrame: ((CFTimeInterval) -> Void)?
 
     /// --log / --debug: print why snow leaves a window.
     var debugLog = false
@@ -117,6 +122,7 @@ final class Snowpack {
             stepClumps(fdt)
         }
         if mapsDirty { buildMaps(); mapsDirty = false }
+        afterFrame?(now)
     }
 
     // MARK: Surfaces
@@ -130,13 +136,18 @@ final class Snowpack {
         // the very top) down to the bottom edge, i.e. over the Dock's area. With the Dock showing, no
         // normal window can be sized like that (maximized ones stop above the Dock). Measured on a
         // notched MacBook: full screen = (0, 33, 1470, 923), maximized = (0, 33, 1470, 844).
-        let fullScreen = Set(screens.indices.filter { i in
+        let wasFullScreen = fullScreen
+        fullScreen = Set(screens.indices.filter { i in
             let s = screens[i]
             return windows.contains { w in
                 w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 &&
                 w.frame.maxY >= s.frame.maxY - 1 && w.frame.minY <= s.frame.minY + s.menuBar + 1
             }
         })
+        if fullScreen != wasFullScreen, debugLog {
+            let covering = windows.filter { w in screens.contains { s in w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 && w.frame.maxY >= s.frame.maxY - 1 } }
+            log("full screen on screens \(fullScreen.sorted()) (screens \(screens.map(\.frame)), covering windows \(covering.map { "\($0.id): \($0.frame)" }))")
+        }
         for (i, w) in windows.enumerated() {
             let f = w.frame.offsetBy(dx: w.velocity.dx * ahead, dy: w.velocity.dy * ahead)
             // Skip tops hidden under the menu bar (maximized / full-screen windows).
@@ -350,6 +361,34 @@ final class Snowpack {
             }
             if done { clumps.swapAt(i, clumps.count - 1); clumps.removeLast() } else { i += 1 }
         }
+    }
+
+    // MARK: Queries (Santa's gifts)
+
+    /// Global x stretches on screen `si` where `key`'s top is the first thing falling snow reaches (not
+    /// under another window): read off the flakes' landing map, so snow and gifts agree on what's exposed.
+    func exposedSpans(_ key: SurfaceKey, screen si: Int) -> [ClosedRange<Float>] {
+        guard screens.indices.contains(si) else { return [] }
+        let step = Float(screens[si].frame.width) / Float(Physics.mapSize), left = Float(screens[si].frame.minX)
+        var spans: [ClosedRange<Float>] = []
+        var start: Int?
+        for j in 0...Physics.mapSize {
+            let k = j < Physics.mapSize ? Int(owner[si][j]) : -1
+            let mine = k >= 0 && k < mapSurfaces.count && mapSurfaces[k].key == key
+            if mine && start == nil { start = j }
+            if !mine, let a = start { spans.append(left + Float(a) * step ... left + Float(j) * step); start = nil }
+        }
+        return spans
+    }
+
+    /// The snow's top (global y) on surface `key` at global x, or nil if that surface is gone or x is
+    /// off its ends.
+    func snowTop(_ key: SurfaceKey, x: Float) -> Float? {
+        guard let s = surfaces.first(where: { $0.key == key }), let p = piles[key], !p.h.isEmpty else { return nil }
+        let lx = x - Float(s.x)
+        guard lx >= 0, lx < Float(s.width) else { return nil }
+        let col = min(p.h.count - 1, Int(lx / Physics.colW))
+        return Float(s.y) + s.drop(column: col) - p.lift - p.h[col]
     }
 
     // MARK: Landing maps

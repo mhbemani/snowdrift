@@ -1,6 +1,6 @@
 # Snowdrift ❄️
 
-Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life.
+Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life. Now and then Santa flies over and leaves a gift on one of your windows.
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
@@ -17,6 +17,7 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M4 | Mouse pushes and compacts snow; slab physics, sideways friction, fading lumps | ✅ |
 | M5 | Menu bar settings, multiple monitors, pause rules | ✅ |
 | M6 | Packaged .app, launch at login, signed release | ✅ |
+| M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS · Windows in testing |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
@@ -35,6 +36,7 @@ The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sh
 - **Dock without permissions.** The Dock's platter is computed the way the Dock lays itself out: icon size and items give its natural width (59 pt per icon at size 55), and when that doesn't fit the screen minus 40 pt per side it shrinks to fit. Checked against four measured Docks on two displays (within 1 pt); it follows the Dock as apps launch, quit, or get pinned.
 - **A plow that only touches what it touches.** The cursor is a 10 pt circle following its real path; snow it passes through gathers into a gentle rounded hill that travels with it as its own layer (no eating or leaving bits of the snow under it). A full hill takes no more snow, and stops whole against a screen edge.
 - **Prediction.** Window positions are extrapolated to the moment the frame reaches the screen, so snow doesn't trail a dragged window.
+- **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation in a window that exists only while he or a gift is on screen, at full Retina sharpness (the snow draws at 1x), and there was no measurable CPU difference during a visit. The art is one 512×352 sprite sheet. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
 - **Zero cost when nobody's looking.** Drawing and window polling stop entirely while snow is off, the screen is locked, the screensaver runs or the displays sleep; Low Power Mode halves the frame rate.
 - **No permissions, no network.** Only window rectangles are read (no titles, no pixels), so it never asks for Screen Recording or Accessibility.
 
@@ -84,9 +86,11 @@ cd macos && swift run -c release Snowdrift
 | `--lead L` | predict window positions L frames ahead, 0–5 (default 1) |
 | `--snowrate R` | pile growth speed multiplier (default 1; 20 to see piles fast) |
 | `--log` | print why snow leaves a window (tracking, slab breaking, sliding) |
-| `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops) and exit |
+| `--santa S` | send Santa S seconds after start |
+| `--snapshots D` | save what the Santa visit draws (windows as plain boxes) as PNGs in folder D every 0.2 s |
+| `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops, ropes sag, reindeer out of step) and exit |
 
-The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks.
+The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it), and clicking it pops it in a burst of glints. Santa never comes while an app is in full screen, and an unopened gift fades away after 10 minutes.
 
 ## Code
 
@@ -104,9 +108,12 @@ macOS files, under `macos/Sources/Snowdrift/` unless noted:
 | `WindowTracker.swift` | window positions on a background thread (no permissions) |
 | `Dock.swift` | the Dock's platter from its layout |
 | `Renderer.swift`, `Shaders.swift` | Metal: shared GPU setup, per-screen drawing, the shaders |
+| `Visit.swift` | Santa's visit: schedule, the team's motion and ropes, the gift's fall, landing and ride |
+| `VisitView.swift`, `VisitAtlas.swift` | draws the visit with Core Animation; the sprite sheet (generated) |
 | `SelfTest.swift` | `--selftest` |
 | `macos/scripts/build-app.sh` | universal `.app`, signing, release zip |
 | `macos/scripts/make-icon.swift` | draws `macos/Resources/AppIcon.icns` |
+| `assets/visit/` | Santa's art: SVG sources, `make.py` (reindeer frames, gift colours), `make-atlas.swift` (the sprite sheet for both apps) |
 
 Windows files, under `windows/src/` unless noted (same physics and self-check scenarios as macOS):
 

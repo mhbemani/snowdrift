@@ -1,0 +1,246 @@
+import AppKit
+import QuartzCore
+
+/// Draws `Visit` with Core Animation at full Retina sharpness (the snow overlay draws at 1x, which
+/// would blur the sprites' outlines). A click-through panel exists per screen only while something
+/// is on it, so between visits this costs nothing. Each landed gift gets a tiny panel of its own that
+/// takes clicks; everything else stays click-through.
+@MainActor
+final class VisitView {
+    private let images: [CGImage]          // by Visit.Art
+    private let shaded: [CGImage]          // the deer frames, darker, for the far reindeer
+    private var panels: [Int: (panel: NSPanel, root: CALayer)] = [:]
+    private var spriteLayers: [Int: [CALayer]] = [:]
+    private var ropeLayers: [Int: [CAShapeLayer]] = [:]
+    private var buttons: [Int: (panel: NSPanel, rect: CGRect)] = [:]
+    private var items: [Visit.Item] = []
+    private let visit: Visit
+    var hideFromSharing = true { didSet { for p in panels.values { p.panel.sharingType = hideFromSharing ? .none : .readOnly } } }
+
+    init?(visit: Visit) {
+        guard let data = Data(base64Encoded: VisitAtlas.png), let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let atlas = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let cut = VisitAtlas.rects.compactMap { atlas.cropping(to: $0) }
+        guard cut.count == VisitAtlas.rects.count else { return nil }
+        images = cut
+        shaded = (1...3).map { Self.darken(cut[$0], by: 0.8) ?? cut[$0] }
+        self.visit = visit
+    }
+
+    private static func darken(_ img: CGImage, by k: CGFloat) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let r = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+        ctx.draw(img, in: r)
+        ctx.setBlendMode(.sourceAtop)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1 - k))
+        ctx.fill(r)
+        return ctx.makeImage()
+    }
+
+    /// Mirrors the model onto layers. `screens` in global top-left points.
+    func update(screens: [ScreenInfo], hidden: Bool) {
+        if hidden || !visit.isActive {
+            if !panels.isEmpty || !buttons.isEmpty { tearDown() }
+            return
+        }
+        visit.items(into: &items)
+        // Which screen each item is on (by its centre).
+        func screen(_ x: Float, _ y: Float) -> Int? {
+            screens.firstIndex { $0.frame.insetBy(dx: -200, dy: -200).contains(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
+        }
+        var used: [Int: (sprites: Int, ropes: Int)] = [:]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (z, item) in items.enumerated() {
+            switch item {
+            case .sprite(let s):
+                guard let si = screen(s.x, s.y), let root = root(si, screens) else { continue }
+                let n = used[si, default: (0, 0)].sprites
+                used[si, default: (0, 0)].sprites = n + 1
+                let layer = spriteLayer(si, n, root)
+                let img = s.shade < 1 && (1...3).contains(s.art.rawValue) ? shaded[s.art.rawValue - 1] : images[s.art.rawValue]
+                if layer.contents == nil || (layer.contents as! CGImage) !== img { layer.contents = img }
+                let o = screens[si].frame.origin
+                layer.bounds = CGRect(x: 0, y: 0, width: CGFloat(abs(s.w)), height: CGFloat(s.h))
+                layer.position = CGPoint(x: CGFloat(s.x) - o.x, y: CGFloat(s.y) - o.y)
+                var t = CATransform3DMakeRotation(CGFloat(s.angle), 0, 0, 1)
+                if s.w < 0 { t = CATransform3DScale(t, -1, 1, 1) }
+                layer.transform = t
+                layer.opacity = s.alpha
+                layer.zPosition = CGFloat(z)
+                layer.isHidden = false
+            case .rope(let r):
+                guard let si = screen(r.a.x, r.a.y), let root = root(si, screens) else { continue }
+                let n = used[si, default: (0, 0)].ropes
+                used[si, default: (0, 0)].ropes = n + 1
+                let layer = ropeLayer(si, n, root)
+                let o = SIMD2(Float(screens[si].frame.minX), Float(screens[si].frame.minY))
+                let path = CGMutablePath()
+                func pt(_ v: SIMD2<Float>) -> CGPoint { CGPoint(x: CGFloat(v.x - o.x), y: CGFloat(v.y - o.y)) }
+                path.move(to: pt(r.a))
+                path.addQuadCurve(to: pt(r.b), control: pt(r.c))
+                layer.path = path
+                layer.strokeColor = r.far ? CGColor(red: 0.66, green: 0.47, blue: 0.16, alpha: 1) : CGColor(red: 0.79, green: 0.54, blue: 0.17, alpha: 1)
+                layer.lineWidth = r.far ? 1.3 : 1.6
+                layer.zPosition = CGFloat(z)
+                layer.isHidden = false
+            }
+        }
+        // Hide what wasn't used this frame; drop panels for screens with nothing on them.
+        for (si, layers) in spriteLayers { for l in layers.dropFirst(used[si]?.sprites ?? 0) { l.isHidden = true } }
+        for (si, layers) in ropeLayers { for l in layers.dropFirst(used[si]?.ropes ?? 0) { l.isHidden = true } }
+        CATransaction.commit()
+        for si in panels.keys where used[si] == nil { closePanel(si) }
+        updateButtons(screens)
+    }
+
+    private func root(_ si: Int, _ screens: [ScreenInfo]) -> CALayer? {
+        if let p = panels[si] { return p.root }
+        guard let primary = NSScreen.screens.first, screens.indices.contains(si) else { return nil }
+        let f = screens[si].frame                                // top-left global → Cocoa bottom-left
+        let frame = CGRect(x: f.minX, y: primary.frame.height - f.maxY, width: f.width, height: f.height)
+        let panel = Self.panel(frame, clicks: false, sharing: hideFromSharing)
+        let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        // y down, like the model. Not on the view's own layer: AppKit resets that one's flip to match
+        // the (unflipped) view, which drew everything mirrored vertically. A child layer keeps it.
+        let host = CALayer()
+        view.layer = host
+        view.wantsLayer = true
+        let root = CALayer()
+        root.frame = CGRect(origin: .zero, size: frame.size)
+        root.isGeometryFlipped = true
+        host.addSublayer(root)
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        panels[si] = (panel, root)
+        return root
+    }
+
+    private func spriteLayer(_ si: Int, _ n: Int, _ root: CALayer) -> CALayer {
+        var list = spriteLayers[si, default: []]
+        while list.count <= n {
+            let l = CALayer()
+            l.contentsGravity = .resize
+            l.contentsScale = 2
+            l.minificationFilter = .trilinear
+            root.addSublayer(l)
+            list.append(l)
+        }
+        spriteLayers[si] = list
+        return list[n]
+    }
+
+    private func ropeLayer(_ si: Int, _ n: Int, _ root: CALayer) -> CAShapeLayer {
+        var list = ropeLayers[si, default: []]
+        while list.count <= n {
+            let l = CAShapeLayer()
+            l.fillColor = nil
+            l.lineCap = .round
+            root.addSublayer(l)
+            list.append(l)
+        }
+        ropeLayers[si] = list
+        return list[n]
+    }
+
+    private func closePanel(_ si: Int) {
+        panels[si]?.panel.orderOut(nil)
+        panels[si]?.panel.close()
+        panels[si] = nil; spriteLayers[si] = nil; ropeLayers[si] = nil
+    }
+
+    private func tearDown() {
+        for si in Array(panels.keys) { closePanel(si) }
+        for b in buttons.values { b.panel.orderOut(nil); b.panel.close() }
+        buttons = [:]
+    }
+
+    // MARK: Test snapshots
+
+    /// Renders each visit panel's real layer tree (Core Animation's own `render(in:)`, so what the
+    /// screen shows, flips included) over the surfaces (windows as cream boxes) into a PNG, without
+    /// capturing anything else on screen.
+    func snapshot(to path: String, surfaces: [Surface], screens: [ScreenInfo]) {
+        for (si, p) in panels {
+            guard let host = p.panel.contentView?.layer, screens.indices.contains(si) else { continue }
+            let f = screens[si].frame
+            guard let ctx = CGContext(data: nil, width: Int(f.width), height: Int(f.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            ctx.setFillColor(CGColor(red: 0.13, green: 0.19, blue: 0.31, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: f.width, height: f.height))
+            for s in surfaces.reversed() where s.height > 0 {          // CG is y up: flip each box
+                ctx.setFillColor(CGColor(red: 0.98, green: 0.95, blue: 0.91, alpha: 1))
+                ctx.fill(CGRect(x: s.x - f.minX, y: f.height - (s.y - f.minY) - s.height, width: s.width, height: s.height))
+            }
+            host.render(in: ctx)
+            guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImage(dest, img, nil)
+            CGImageDestinationFinalize(dest)
+        }
+    }
+
+    // MARK: Gift buttons
+
+    private func updateButtons(_ screens: [ScreenInfo]) {
+        guard let primary = NSScreen.screens.first else { return }
+        let live = visit.clickable
+        for id in buttons.keys where !live.contains(where: { $0.id == id }) {
+            buttons[id]?.panel.orderOut(nil); buttons[id]?.panel.close(); buttons[id] = nil
+        }
+        for (id, r) in live {
+            let frame = CGRect(x: r.minX, y: primary.frame.height - r.maxY, width: r.width, height: r.height)
+            if let b = buttons[id] {
+                if abs(b.rect.minX - frame.minX) > 0.5 || abs(b.rect.minY - frame.minY) > 0.5 {
+                    b.panel.setFrameOrigin(frame.origin)              // only when the window under it moved
+                    buttons[id]!.rect = frame
+                }
+            } else {
+                let panel = Self.panel(frame, clicks: true, sharing: hideFromSharing)
+                let button = GiftButton(frame: CGRect(origin: .zero, size: frame.size))
+                button.onClick = { [weak self] in self?.visit.open(id) }
+                button.onHover = { [weak self] on in self?.visit.setHover(id, on) }
+                panel.contentView = button
+                panel.orderFrontRegardless()
+                buttons[id] = (panel, frame)
+            }
+        }
+    }
+
+    private static func panel(_ frame: CGRect, clicks: Bool, sharing hidden: Bool) -> NSPanel {
+        let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.level = .statusBar
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = !clicks
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.sharingType = hidden ? .none : .readOnly
+        p.isReleasedWhenClosed = false
+        return p
+    }
+}
+
+/// The landed gift's click target: nearly invisible (the window server skips fully clear pixels,
+/// so it's filled at 1% alpha), a hand cursor, a hover lift.
+private final class GiftButton: NSView {
+    var onClick: (() -> Void)?
+    var onHover: ((Bool) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = CGColor(gray: 1, alpha: 0.01)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.pointingHand.set() }
+    override func mouseEntered(with event: NSEvent) { NSCursor.pointingHand.set(); onHover?(true) }
+    override func mouseExited(with event: NSEvent) { NSCursor.arrow.set(); onHover?(false) }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+}

@@ -6,17 +6,23 @@
 //   --snowrate R  pile growth speed multiplier, 0–100 (default 1; 20 to see piles quickly)
 //   --debug       outline tracked windows + Dock estimate, print stats on quit (includes --log)
 //   --log         print why snow leaves a window
+//   --santa S     send Santa S seconds after start (otherwise he comes every 20–45 minutes)
+//   --santa-every S  a visit every S seconds, for testing (only one sleigh flies at a time)
+//   --snapshots D save the visit's layers as PNGs in folder D every 1.5 s (for tests)
 //   --selftest    check the physics invariants and exit
 //
 // Files: main (startup) · Controller (menu, settings, pause, displays) · Snowpack (snow on surfaces)
 // · Model (surfaces, piles, per-pile physics) · Physics (tunables) · WindowTracker · Dock
-// · Renderer + Shaders (Metal) · SelfTest.
+// · Renderer + Shaders (Metal) · Visit + VisitView + VisitAtlas (Santa) · SelfTest.
 
 import AppKit
 
 /// Command-line options, clamped to safe ranges (a bad value can't divide by zero or overflow).
 struct Options {
     var seconds: Double?
+    var santa: Double?
+    var santaEvery: Double?
+    var snapshots: String?
     var fps = 60
     var leadFrames = 1.0
     var snowRate: Float = 1
@@ -28,6 +34,9 @@ struct Options {
             return v
         }
         seconds = value("--seconds").map { max(0, $0) }
+        santa = value("--santa").map { min(3600, max(0, $0)) }
+        santaEvery = value("--santa-every").map { min(3600, max(1, $0)) }
+        if let i = args.firstIndex(of: "--snapshots"), i + 1 < args.count { snapshots = args[i + 1] }
         fps = Int(min(120, max(1, value("--fps") ?? 60)))
         leadFrames = min(5, max(0, value("--lead") ?? 1))
         snowRate = Float(min(100, max(0, value("--snowrate") ?? 1)))
@@ -80,6 +89,10 @@ do {
 } catch {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
 }
+
+if let s = options.santa { controller.sendSanta(after: s) }
+if let s = options.santaEvery { controller.sendSanta(every: s) }
+controller.snapshotDir = options.snapshots
 
 if options.debug {
     NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
