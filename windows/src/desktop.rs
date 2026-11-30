@@ -65,10 +65,10 @@ pub fn taskbar(scale: f32) -> Option<Rect> {
 }
 
 /// True while an app runs in full screen (the shell's own notion: games, videos, presentations).
-pub fn full_screen() -> bool {
+pub fn full_screen() -> (bool, i32) {
     match unsafe { SHQueryUserNotificationState() } {
-        Ok(s) => s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE,
-        Err(_) => false,
+        Ok(s) => (s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE, s.0),
+        Err(_) => (false, -1),
     }
 }
 
@@ -109,6 +109,7 @@ pub struct Tracker {
     last_poll: f64,
     own_pid: u32,
     pub include_own: bool,              // tests only: track this process's own windows
+    pub log: bool,                      // --log: print windows appearing, vanishing and jumping
 }
 
 impl Tracker {
@@ -124,7 +125,7 @@ impl Tracker {
         let hooks = ranges.iter().map(|(a, b)| unsafe {
             SetWinEventHook(*a, *b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         }).collect();
-        Tracker { hooks, last: HashMap::new(), windows: Vec::new(), last_poll: -1.0, own_pid: unsafe { GetCurrentProcessId() }, include_own: false }
+        Tracker { hooks, last: HashMap::new(), windows: Vec::new(), last_poll: -1.0, own_pid: unsafe { GetCurrentProcessId() }, include_own: false, log: false }
     }
 
     /// The windows, front to back, in global DIPs, with smoothed speeds.
@@ -150,9 +151,18 @@ impl Tracker {
                 } else if dt < 0.005 { vx = *pvx; vy = *pvy; }
             }
             if vx.abs() + vy.abs() > 1.0 { DIRTY.store(true, Ordering::Relaxed); }   // moving: keep reading
+            if self.log {
+                match self.last.get(&id) {
+                    None => println!("[{now:.2}] window {id:#x} ({}) appears at {:?}", class_of(id), r),
+                    Some((p, ..)) if (r.x - p.x).abs() + (r.y - p.y).abs() + (r.w - p.w).abs() + (r.h - p.h).abs() > 80.0 =>
+                        println!("[{now:.2}] window {id:#x} ({}) jumps {:?} -> {:?} in {:.3} s (speed {vx:.0}, {vy:.0})", class_of(id), p, r, dt),
+                    _ => {}
+                }
+            }
             next.insert(id, (r, vx, vy));
             self.windows.push(TrackedWindow { id, frame: r, vx, vy });
         }
+        if self.log { for id in self.last.keys().filter(|k| !next.contains_key(k)) { println!("[{now:.2}] window {id:#x} gone"); } }
         self.last = next;
         &self.windows
     }
@@ -160,6 +170,46 @@ impl Tracker {
 
 impl Drop for Tracker {
     fn drop(&mut self) { for h in &self.hooks { unsafe { let _ = UnhookWinEvent(*h); } } }
+}
+
+/// `--log`: every visible top-level window once, with why the tracker keeps or skips it (class
+/// names only, never titles).
+pub fn dump_windows(scale: f32) {
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
+        let scale = unsafe { *(data.0 as *const f32) };
+        unsafe {
+            if !shown(hwnd) { return TRUE; }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let rect = to_dip(r, scale);
+            if rect.w < 40.0 || rect.h < 40.0 { return TRUE; }
+            let mut kept: Vec<(isize, Rect)> = Vec::new();
+            let ctx = (&mut kept as *mut Vec<(isize, Rect)>, GetCurrentProcessId(), false, scale);
+            each_window(hwnd, LPARAM(&ctx as *const _ as isize));
+            let why = if !kept.is_empty() { "kept".to_string() } else {
+                let mut w = Vec::new();
+                if IsIconic(hwnd).as_bool() { w.push("minimized"); }
+                if ex & WS_EX_TOOLWINDOW.0 != 0 { w.push("toolwindow"); }
+                if ex & WS_EX_NOACTIVATE.0 != 0 { w.push("noactivate"); }
+                if cloaked != 0 { w.push("cloaked"); }
+                if w.is_empty() { w.push("owner/popup rule or shell"); }
+                format!("skipped: {}", w.join(", "))
+            };
+            println!("  {} {:?} topmost {} -> {why}", class_of(hwnd.0 as isize), rect, ex & WS_EX_TOPMOST.0 != 0);
+        }
+        TRUE
+    }
+    println!("visible top-level windows, front to back:");
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&scale as *const f32 as isize)); }
+}
+
+fn class_of(id: isize) -> String {
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(HWND(id as *mut _), &mut class) } as usize;
+    String::from_utf16_lossy(&class[..len])
 }
 
 /// Top-level windows only: their parent is the desktop, which is always visible on a real desktop

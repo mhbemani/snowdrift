@@ -9,10 +9,14 @@ pub const SNOWFALL: [(&str, f32); 3] = [("Light", 0.5), ("Medium", 1.0), ("Heavy
 pub const WIND: [(&str, f32); 3] = [("Calm", 0.0), ("Breeze", 6.0), ("Windy", 24.0)];        // DIP/s sideways
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Settings { pub snowfall: usize, pub wind: usize, pub hide_from_sharing: bool }
+pub struct Settings {
+    pub snowfall: usize, pub wind: usize, pub hide_from_sharing: bool, pub santa: bool,
+    /// The collection: how often each surprise came out of a gift (visit::SURPRISES order).
+    pub found: [u32; 5],
+}
 
 impl Default for Settings {
-    fn default() -> Settings { Settings { snowfall: 1, wind: 1, hide_from_sharing: true } }
+    fn default() -> Settings { Settings { snowfall: 1, wind: 1, hide_from_sharing: true, santa: true, found: [0; 5] } }
 }
 
 fn path() -> Option<PathBuf> { std::env::current_exe().ok().map(|p| p.with_file_name("snowdrift.ini")) }
@@ -28,7 +32,8 @@ impl Settings {
                 "snowfall" => if let Some(n) = n.filter(|n| *n < SNOWFALL.len()) { s.snowfall = n },
                 "wind" => if let Some(n) = n.filter(|n| *n < WIND.len()) { s.wind = n },
                 "hide_from_sharing" => if let Some(n) = n { s.hide_from_sharing = n != 0 },
-                _ => {}
+                "santa_visits" => if let Some(n) = n { s.santa = n != 0 },
+                k => if let (Some(i), Some(n)) = (k.strip_prefix("found_").and_then(crate::visit::Surprise::parse), n) { s.found[i as usize] = n as u32 },
             }
         }
         s
@@ -40,8 +45,13 @@ impl Settings {
 
     /// Best effort: a read-only folder just means settings aren't remembered.
     pub fn save(&self) {
-        let text = format!("snowfall={}\nwind={}\nhide_from_sharing={}\n", self.snowfall, self.wind, self.hide_from_sharing as u8);
-        if let Some(p) = path() { let _ = std::fs::write(p, text); }
+        if let Some(p) = path() { let _ = std::fs::write(p, self.to_text()); }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut t = format!("snowfall={}\nwind={}\nhide_from_sharing={}\nsanta_visits={}\n", self.snowfall, self.wind, self.hide_from_sharing as u8, self.santa as u8);
+        for (s, n) in crate::visit::SURPRISES.iter().zip(self.found) { t += &format!("found_{}={n}\n", s.key()); }
+        t
     }
 }
 

@@ -3,7 +3,8 @@
 
 use crate::model::*;
 use crate::physics::*;
-use crate::snowpack::{FrameInput, Snowpack};
+use crate::snowpack::{FrameInput, Snowpack, TrackedWindow};
+use crate::visit::{self, GiftState, Visit};
 
 fn surface(key: SurfaceKey, x: f32, y: f32, width: f32, height: f32, drops: bool, max: f32) -> Surface {
     Surface { key, x, y, width, height, depth: 0.5, drops_at_edges: drops, max_height: max, radius: 0.0, vx: 0.0, vy: 0.0 }
@@ -155,9 +156,117 @@ pub fn run(snowpack: &mut Snowpack) -> Vec<String> {
 
     // 9. Settings file: round trip; bad or unknown values fall back to the defaults.
     use crate::settings::Settings;
-    let s = Settings { snowfall: 2, wind: 0, hide_from_sharing: false };
-    let text = format!("snowfall={}\nwind={}\nhide_from_sharing={}\n", s.snowfall, s.wind, s.hide_from_sharing as u8);
-    if Settings::parse(&text) != s { fail.push("settings: round trip changed them".into()); }
+    let s = Settings { snowfall: 2, wind: 0, hide_from_sharing: false, santa: false, found: [3, 0, 1, 0, 7] };
+    if Settings::parse(&s.to_text()) != s { fail.push("settings: round trip changed them".into()); }
     if Settings::parse("snowfall=9\nwind=-1\njunk\n") != Settings::default() { fail.push("settings: bad values not ignored".into()); }
+
+    // 10. Santa's ropes: taut (no sag) at or past their length, sagging more as the ends close in.
+    if visit::rope_sag(100.0, 100.0) != 0.0 || visit::rope_sag(120.0, 100.0) != 0.0 { fail.push("rope: sags while taut".into()); }
+    let (s95, s80) = (visit::rope_sag(95.0, 100.0), visit::rope_sag(80.0, 100.0));
+    if !(s95 > 0.0 && s80 > s95) { fail.push(format!("rope: sag {s95} at 95%, {s80} at 80% of its length")); }
+
+    // 11. The reindeer don't gallop in lockstep: over 20 s all four show the same frame < 40% of the time.
+    let same = (0..1200).filter(|k| { let t = *k as f32 / 60.0; (1..4).all(|i| visit::gallop_frame(i, t) == visit::gallop_frame(0, t)) }).count();
+    if same > 480 { fail.push(format!("gallop: all four reindeer in step {}% of the time", same * 100 / 1200)); }
+
+    // 11b. Reindeer bodies follow their stride: nose up while climbing after the push-off, nose down
+    //      coming in to land (tilt is clockwise, so nose up is negative facing right).
+    let (mut climbs, mut lands, mut wrong) = (0, 0, 0);
+    for k in 0..600 {
+        let t = k as f32 / 60.0;
+        let (st, angle) = (visit::stride(0, t), visit::pose(0, Some(t)).1);
+        if (0.05..=0.2).contains(&st) { climbs += 1; if angle >= 0.0 { wrong += 1; } }
+        if (0.55..=0.7).contains(&st) { lands += 1; if angle <= 0.0 { wrong += 1; } }
+    }
+    if climbs == 0 || lands == 0 || wrong > 0 { fail.push(format!("stride: body tilt wrong in {wrong} of {} samples", climbs + lands)); }
+
+    // 12. A gift dropped over a window lands on it, rides along when the window moves, and falls to the
+    //     ground when the window closes.
+    fail.extend(gift_rides_window());
+    fail.extend(gift_brings_snowman());
+    fail.extend(maximized_hides_behind());
+    fail
+}
+
+fn gift_rides_window() -> Vec<String> {
+    let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, landing_rate: 0.0 };
+    let mut sp = Snowpack::new(vec![screen], 0.0, 1.0, 38.0);
+    let mut visit = Visit::new(11);
+    visit.window_chance = 1.0;                       // aim at the window (normally 40%)
+    visit.send_now(Some(0.0));
+    let mut win = TrackedWindow { id: 5, frame: Rect { x: 600.0, y: 600.0, w: 700.0, h: 400.0 }, vx: 0.0, vy: 0.0 };
+    let mut t = 0.0;
+    let mut step = |sp: &mut Snowpack, visit: &mut Visit, wins: &[TrackedWindow], frames: usize| {
+        for _ in 0..frames {
+            t += 1.0 / 60.0;
+            sp.frame(t, &FrameInput { windows: wins, taskbar: None, full_screen_hint: false, mouse: (-100.0, -100.0) });
+            visit.frame(t, sp, 0.0);
+        }
+    };
+    let landed = |v: &Visit| v.gifts.first().map(|g| (g.state, g.p));
+    for _ in 0..30 * 60 {
+        step(&mut sp, &mut visit, &[win], 1);
+        if matches!(landed(&visit), Some((GiftState::Landed { .. }, _))) { break; }
+    }
+    let Some((GiftState::Landed { key: SurfaceKey::Window(5), .. }, p0)) = landed(&visit) else {
+        return vec![format!("gift: didn't land on the window ({:?})", landed(&visit))];
+    };
+    win.frame.x += 100.0;
+    step(&mut sp, &mut visit, &[win], 30);
+    let mut fail = Vec::new();
+    match landed(&visit) {
+        Some((GiftState::Landed { .. }, p)) if (p.x - p0.x - 100.0).abs() < 1.0 => {}
+        other => fail.push(format!("gift: didn't ride the window 100 to the right ({p0:?} -> {other:?})")),
+    }
+    step(&mut sp, &mut visit, &[], 5 * 60);
+    match landed(&visit) {
+        Some((GiftState::Landed { key: SurfaceKey::Ground(0), .. }, p)) if p.y > 1000.0 => {}
+        other => fail.push(format!("gift: didn't fall to the ground when the window closed ({other:?})")),
+    }
+    fail
+}
+
+/// A gift on the ground opens itself (`--auto-open`), a snowman stands where it was, gets pushed
+/// 3 s later and his balls shatter into snow.
+fn gift_brings_snowman() -> Vec<String> {
+    let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, landing_rate: 0.0 };
+    let mut sp = Snowpack::new(vec![screen], 0.0, 1.0, 38.0);
+    let mut visit = Visit::new(5);
+    visit.window_chance = 0.0;
+    visit.forced_surprise = Some(visit::Surprise::Snowman);
+    visit.auto_open = Some(1.0);
+    visit.send_now(Some(0.0));
+    let (mut items, mut stood, mut burst) = (Vec::new(), false, false);
+    let snowman = |items: &[visit::Item]| items.iter().any(|i| matches!(i, visit::Item::Sprite(s) if s.art == visit::Art::SnowBottom as usize));
+    for f in 0..60 * 60 {
+        let t = f as f64 / 60.0;
+        sp.frame(t, &FrameInput { windows: &[], taskbar: None, full_screen_hint: false, mouse: (-100.0, -100.0) });
+        visit.frame(t, &mut sp, 0.0);
+        visit.items(&mut items);
+        stood |= snowman(&items);
+        burst |= stood && !sp.clumps.is_empty();
+    }
+    let mut fail = Vec::new();
+    if visit.found != [visit::Surprise::Snowman] { fail.push(format!("surprise: gift brought {:?}, not one snowman", visit.found)); }
+    if !stood { fail.push("surprise: no snowman stood up".into()); }
+    if snowman(&items) { fail.push("surprise: the snowman wasn't knocked over".into()); }
+    if !burst { fail.push("surprise: his snowballs didn't shatter into snow".into()); }
+    fail
+}
+
+/// A maximized window (top at the screen's top) carries no snow but hides the windows behind it:
+/// snow must not land on them while it's in front, and does again once it's gone.
+fn maximized_hides_behind() -> Vec<String> {
+    let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, landing_rate: 0.0 };
+    let mut sp = Snowpack::new(vec![screen], 0.0, 1.0, 38.0);
+    let max = TrackedWindow { id: 1, frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1032.0 }, vx: 0.0, vy: 0.0 };
+    let back = TrackedWindow { id: 2, frame: Rect { x: 300.0, y: 500.0, w: 600.0, h: 300.0 }, vx: 0.0, vy: 0.0 };
+    let mut fail = Vec::new();
+    for (k, wins) in [vec![max, back], vec![back]].iter().enumerate() {
+        for f in 1..=3 { sp.frame(k as f64 + f as f64 / 60.0, &FrameInput { windows: wins, taskbar: None, full_screen_hint: false, mouse: (-100.0, -100.0) }); }
+        let open = !sp.exposed_spans(SurfaceKey::Window(2), 0).is_empty();
+        if k == 0 && (open || sp.covers.len() != 1) { fail.push(format!("maximized: window behind still takes snow ({} covers)", sp.covers.len())); }
+        if k == 1 && !open { fail.push("maximized: window behind takes no snow after it's gone".into()); }
+    }
     fail
 }

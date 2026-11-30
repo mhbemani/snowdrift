@@ -187,7 +187,7 @@ final class Snowpack {
                 let cut = p.resize(to: cols)                     // shrunk: the cut-off part falls
                 if cut > 0 {
                     spawnClumps(mass: cut, x0: Float(s.x) + Float(p.h.count) * Physics.colW,
-                                width: Float(before - p.h.count) * Physics.colW, y: Float(s.y))
+                                width: Float(before - p.h.count) * Physics.colW, y: Float(s.y), heights: [])
                 }
                 if before != p.h.count { mapsDirty = true }
             } else {
@@ -200,7 +200,7 @@ final class Snowpack {
             guard case .window = key else { continue }              // Dock hidden in full screen keeps its snow
             if let p = piles[key], let s = lastSurfaces[key] {
                 log("window \(key) no longer a surface: \(Int(p.mass)) pt² of snow falls")
-                spawnClumps(mass: p.mass, x0: Float(s.x), width: Float(p.h.count) * Physics.colW, y: Float(s.y))
+                spawnClumps(mass: p.mass, x0: Float(s.x), width: Float(p.h.count) * Physics.colW, y: Float(s.y) - p.lift, heights: p.h)
             }
             piles[key] = nil; lastSurfaces[key] = nil; mapsDirty = true
         }
@@ -319,11 +319,20 @@ final class Snowpack {
 
     // MARK: Lumps
 
-    private func spawnClumps(mass: Float, x0: Float, width: Float, y: Float) {
+    /// Snow left without a surface falls as lumps. Each starts inside the snow it came from (given
+    /// the pile's column heights) with its share of the mass, a little push and its own drag, so
+    /// they crumble down instead of falling as one straight row.
+    private func spawnClumps(mass: Float, x0: Float, width: Float, y: Float, heights: [Float]) {
         guard mass > 1 else { return }
         let n = max(1, min(24, Int(mass / Physics.clumpMass)))
+        let total = heights.reduce(0, +)
         for i in 0..<n {
-            addClump(x: x0 + (Float(i) + Float.random(in: 0..<1)) * width / Float(n), y: y - 3, mass: mass / Float(n))
+            let cols = heights[i * heights.count / n ..< (i + 1) * heights.count / n]
+            let share: Float = total > 0 ? cols.reduce(0, +) / total : 1 / Float(n)
+            let top: Float = total > 0 ? (cols.max() ?? 0) : 0
+            guard mass * share >= 0.5 else { continue }
+            addClump(x: x0 + (Float(i) + Float.random(in: 0..<1)) * width / Float(n), y: y - 3 - top * Float.random(in: 0.2...1),
+                     vx: Float.random(in: -15...15), vy: Float.random(in: -30...5), mass: mass * share, gk: Float.random(in: 0.8...1.25))
         }
     }
 

@@ -18,7 +18,7 @@ struct Flake { y0: f32, size: f32, alpha: f32, soft: f32, fall: f32, sway_amp: f
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Uniforms { view: [f32; 2], time: f32, wind: f32, dt: f32, pad: [f32; 3] }
+struct Uniforms { view: [f32; 2], time: f32, wind: f32, dt: f32, fade: f32, pad: [f32; 2] }
 
 /// An occluder: rect (x, y, w, h) and depth. 32 bytes, matches HLSL `Occ`.
 #[repr(C)]
@@ -33,6 +33,12 @@ pub struct PileDraw {
     pub count: u32, pub offset: u32, pub pad: [f32; 3],
 }
 
+/// One sprite of Santa's visit (matches the HLSL `Sprite`, 64 bytes): centre, half size (negative x
+/// = mirrored), atlas UV rect (u0, v0, u1, v1), rotation (cos, sin), depth, premultiplied tint.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SpriteGpu { pub c: [f32; 2], pub half: [f32; 2], pub uv: [f32; 4], pub rot: [f32; 2], pub depth: f32, pub pad: f32, pub tint: [f32; 4] }
+
 /// What one screen draws this frame, in that screen's local DIPs.
 #[derive(Default)]
 pub struct Scene {
@@ -41,6 +47,7 @@ pub struct Scene {
     pub heights: Vec<f32>,
     pub clumps: Vec<[f32; 4]>,
     pub maps: Vec<f32>,                 // 1024: landing map then ground map
+    pub sprites: Vec<SpriteGpu>,        // Santa's visit, back to front
 }
 
 /// A CPU-written structured buffer that grows as needed.
@@ -88,6 +95,11 @@ pub struct Gpu {
     blend: ID3D11BlendState, blend_no_color: ID3D11BlendState,
     depth_write: ID3D11DepthStencilState, depth_test: ID3D11DepthStencilState, depth_off: ID3D11DepthStencilState,
     raster: ID3D11RasterizerState,
+    sprite_vs: ID3D11VertexShader, sprite_ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    atlas: Option<ID3D11ShaderResourceView>,     // only while a visit is on (`want_atlas`)
+    atlas_failed: bool,                          // couldn't be decoded: no visits drawn
+    sprites: DynBuf,
     cb_uniforms: ID3D11Buffer, cb_maps: ID3D11Buffer, cb_pile: ID3D11Buffer,
     heights: DynBuf, occs: DynBuf, clumps: DynBuf,
 }
@@ -172,6 +184,14 @@ impl Gpu {
         let occ_ps = ps(s!("occPS"))?;
         let pile_vs = vs(s!("pileVS"))?;
         let pile_ps = ps(s!("pilePS"))?;
+        let sprite_vs = vs(s!("spriteVS"))?;
+        let sprite_ps = ps(s!("spritePS"))?;
+        let sdesc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&sdesc, Some(&mut sampler))? };
 
         let blend_desc = |color: bool| {
             let mut d = D3D11_BLEND_DESC::default();
@@ -214,7 +234,55 @@ impl Gpu {
             blend: blend.unwrap(), blend_no_color: blend_no_color.unwrap(),
             depth_write, depth_test, depth_off, raster: raster.unwrap(),
             heights: DynBuf::new(4), occs: DynBuf::new(32), clumps: DynBuf::new(16),
+            sprite_vs, sprite_ps, sampler: sampler.unwrap(), atlas: None, atlas_failed: false, sprites: DynBuf::new(64),
         })
+    }
+}
+
+impl Gpu {
+    /// Santa's sprite sheet exists only while a visit is on: decoded when one starts (~15 ms),
+    /// freed after. True when it was just freed (the visit is over).
+    pub fn want_atlas(&mut self, on: bool) -> bool {
+        if !on { return self.atlas.take().is_some(); }
+        if self.atlas.is_none() && !self.atlas_failed {
+            match load_atlas(&self.device) {
+                Ok(a) => self.atlas = Some(a),
+                Err(e) => { eprintln!("snowdrift: Santa's sprites unavailable ({e})"); self.atlas_failed = true; }
+            }
+        }
+        false
+    }
+}
+
+/// The sprite atlas (assets/visit-atlas.png, embedded) decoded by Windows' image codecs (WIC) into
+/// premultiplied BGRA, as an immutable texture: 1024×1000, 4 MB of GPU memory.
+fn load_atlas(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    static PNG: &[u8] = include_bytes!("../assets/visit-atlas.png");
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);    // already initialised is fine
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(PNG)?;
+        let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h)?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const c_void, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+        let mut tex = None;
+        device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
+        let mut srv = None;
+        device.CreateShaderResourceView(&tex.unwrap(), None, Some(&mut srv))?;
+        Ok(srv.unwrap())
     }
 }
 
@@ -237,6 +305,34 @@ pub struct ScreenRenderer {
     pub size: [f32; 2],                 // DIPs
     pub landing_rate: f32,
     pub wind: f32,
+    /// The blizzard surprise, 0...1, and its own heavy flakes (only while it's on).
+    blizzard: f32,
+    blizzard_flakes: Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, u32)>,
+}
+
+/// A flake buffer (read by the VS) and its per-flake landing record (written by it).
+fn flake_buffers(dev: &ID3D11Device, data: &[Flake]) -> Result<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView)> {
+    let make = |stride: usize, n: usize, init: *const c_void, uav: bool| -> Result<ID3D11Buffer> {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: (stride * n) as u32, Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | if uav { D3D11_BIND_UNORDERED_ACCESS.0 } else { 0 }) as u32,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32, StructureByteStride: stride as u32,
+            ..Default::default()
+        };
+        let sub = D3D11_SUBRESOURCE_DATA { pSysMem: init, ..Default::default() };
+        let mut b = None;
+        unsafe { dev.CreateBuffer(&desc, Some(&sub), Some(&mut b))? };
+        Ok(b.unwrap())
+    };
+    let flakes = make(std::mem::size_of::<Flake>(), data.len(), data.as_ptr() as *const c_void, false)?;
+    let zeros = vec![0u32; data.len()];
+    let landed = make(4, data.len(), zeros.as_ptr() as *const c_void, true)?;
+    let (mut srv, mut uav) = (None, None);
+    unsafe {
+        dev.CreateShaderResourceView(&flakes, None, Some(&mut srv))?;
+        dev.CreateUnorderedAccessView(&landed, None, Some(&mut uav))?;
+    }
+    Ok((srv.unwrap(), uav.unwrap()))
 }
 
 impl ScreenRenderer {
@@ -257,36 +353,36 @@ impl ScreenRenderer {
         }).collect();
         let landing_rate = data.iter().map(|f| f.lands * f.fall / (h + 20.0)).sum();
 
-        let dev = &gpu.device;
-        let make = |stride: usize, n: usize, init: *const c_void, uav: bool| -> Result<ID3D11Buffer> {
-            let desc = D3D11_BUFFER_DESC {
-                ByteWidth: (stride * n) as u32, Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | if uav { D3D11_BIND_UNORDERED_ACCESS.0 } else { 0 }) as u32,
-                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32, StructureByteStride: stride as u32,
-                ..Default::default()
-            };
-            let sub = D3D11_SUBRESOURCE_DATA { pSysMem: init, ..Default::default() };
-            let mut b = None;
-            unsafe { dev.CreateBuffer(&desc, Some(&sub), Some(&mut b))? };
-            Ok(b.unwrap())
-        };
-        let flakes = make(std::mem::size_of::<Flake>(), count, data.as_ptr() as *const c_void, false)?;
-        let zeros = vec![0u32; count];
-        let landed = make(4, count, zeros.as_ptr() as *const c_void, true)?;
-        let mut srv = None;
-        let mut uav = None;
-        unsafe {
-            dev.CreateShaderResourceView(&flakes, None, Some(&mut srv))?;
-            dev.CreateUnorderedAccessView(&landed, None, Some(&mut uav))?;
+        let (srv, uav) = flake_buffers(&gpu.device, &data)?;
+        Ok(ScreenRenderer { flakes_srv: srv, landed_uav: uav, count: count as u32, size, landing_rate, wind, blizzard: 0.0, blizzard_flakes: None })
+    }
+
+    /// The blizzard level, 0...1: makes its flakes (5× the normal count, big, fast) when it starts and
+    /// frees them when it's over.
+    pub fn set_blizzard(&mut self, gpu: &Gpu, level: f32) {
+        self.blizzard = level;
+        if level <= 0.01 { self.blizzard_flakes = None; return; }
+        if self.blizzard_flakes.is_some() { return; }
+        let count = ((self.size[0] * self.size[1]) / 4500.0 * 5.0).max(1.0) as usize;
+        let mut rng = Rng::new(0xb112);
+        let h = self.size[1];
+        let data: Vec<Flake> = (0..count).map(|_| {
+            let depth = rng.next().powf(1.3);
+            Flake { y0: rng.range(0.0, h), size: 3.0 + 10.0 * depth, alpha: rng.range(0.55, 0.95), soft: 0.6,
+                    fall: 110.0 + 190.0 * depth + rng.range(0.0, 30.0), sway_amp: rng.range(2.0, 6.0), sway_freq: rng.range(1.5, 3.0),
+                    phase: rng.range(0.0, 6.283), lands: 0.0 }
+        }).collect();
+        match flake_buffers(&gpu.device, &data) {
+            Ok((srv, uav)) => self.blizzard_flakes = Some((srv, uav, count as u32)),
+            Err(e) => eprintln!("snowdrift: no blizzard ({e})"),
         }
-        Ok(ScreenRenderer { flakes_srv: srv.unwrap(), landed_uav: uav.unwrap(), count: count as u32, size, landing_rate, wind })
     }
 
     /// Draws a frame into `rtv`/`dsv` (pixel size `px`): occluders (depth only), piles, flakes, lumps.
     pub fn draw(&self, gpu: &mut Gpu, rtv: &ID3D11RenderTargetView, dsv: &ID3D11DepthStencilView,
                 px: [u32; 2], time: f32, dt: f32, scene: &Scene) -> Result<()> {
         let ctx = gpu.ctx.clone();
-        let u = Uniforms { view: self.size, time, wind: self.wind, dt, pad: [0.0; 3] };
+        let u = Uniforms { view: self.size, time, wind: self.wind, dt, fade: 1.0, pad: [0.0; 2] };
         write_cbuffer(&ctx, &gpu.cb_uniforms, &[u])?;
         let mut maps = [0f32; 1024];
         if scene.maps.len() == 1024 { maps.copy_from_slice(&scene.maps) } else { maps.fill(self.size[1]) }
@@ -294,6 +390,7 @@ impl ScreenRenderer {
         gpu.occs.upload(&gpu.device, &ctx, &scene.occluders)?;
         gpu.heights.upload(&gpu.device, &ctx, &scene.heights)?;
         gpu.clumps.upload(&gpu.device, &ctx, &scene.clumps)?;
+        gpu.sprites.upload(&gpu.device, &ctx, &scene.sprites)?;
 
         unsafe {
             ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
@@ -337,11 +434,29 @@ impl ScreenRenderer {
             ctx.PSSetShader(&gpu.flake_ps, None);
             ctx.VSSetShaderResources(0, Some(&[Some(self.flakes_srv.clone())]));
             ctx.DrawInstanced(4, self.count, 0, 0);
+            // 3b. The blizzard: its own flakes, blown hard sideways, faded in and out.
+            if let Some((srv, uav, n)) = &self.blizzard_flakes {
+                write_cbuffer(&ctx, &gpu.cb_uniforms, &[Uniforms { wind: self.wind + 240.0, fade: self.blizzard, ..u }])?;
+                ctx.OMSetRenderTargetsAndUnorderedAccessViews(Some(&rtvs), dsv, 1, 1, Some([Some(uav.clone())].as_ptr()), None);
+                ctx.VSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                ctx.DrawInstanced(4, *n, 0, 0);
+                write_cbuffer(&ctx, &gpu.cb_uniforms, &[u])?;
+            }
             // 4. Lumps.
             if !scene.clumps.is_empty() {
                 ctx.VSSetShader(&gpu.clump_vs, None);
                 ctx.VSSetShaderResources(3, Some(&[gpu.clumps.srv.clone()]));
                 ctx.DrawInstanced(4, scene.clumps.len() as u32, 0, 0);
+            }
+            // 5. Santa's visit: in list order (back to front); gifts on a window hide behind nearer ones.
+            if let (false, Some(atlas)) = (scene.sprites.is_empty(), &gpu.atlas) {
+                ctx.OMSetDepthStencilState(&gpu.depth_test, 0);
+                ctx.VSSetShader(&gpu.sprite_vs, None);
+                ctx.PSSetShader(&gpu.sprite_ps, None);
+                ctx.VSSetShaderResources(4, Some(&[gpu.sprites.srv.clone()]));
+                ctx.PSSetShaderResources(5, Some(&[Some(atlas.clone())]));
+                ctx.PSSetSamplers(0, Some(&[Some(gpu.sampler.clone())]));
+                ctx.DrawInstanced(4, scene.sprites.len() as u32, 0, 0);
             }
         }
         Ok(())

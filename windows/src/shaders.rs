@@ -2,7 +2,7 @@
 //! A port of the macOS Metal shaders: same math, same coordinates (DIPs, screen-local, y down).
 
 pub const HLSL: &str = r#"
-cbuffer Uniforms : register(b0) { float2 viewSize; float time; float wind; float dt; float3 pad0; };
+cbuffer Uniforms : register(b0) { float2 viewSize; float time; float wind; float dt; float uFade; float2 pad0; };
 // maps[0..511]: top of the first surface below (landing flakes stop); maps[512..1023]: ground top.
 cbuffer Maps : register(b1) { float4 maps4[256]; };
 cbuffer Pile : register(b2) { float2 pOrigin; float pColW; float pDepth; float pRadius; float pStartX; float pWidth; uint pCount; uint pOffset; float3 pad1; };
@@ -49,7 +49,7 @@ VOut flakeVS(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;
     VOut o;
     o.pos = fade > 0.0 ? toNDC(float2(x, y) + corner * f.size * 0.5) : float4(2, 2, 2, 1);
-    o.uv = corner; o.alpha = f.alpha * fade; o.soft = f.soft;
+    o.uv = corner; o.alpha = f.alpha * fade * uFade; o.soft = f.soft;
     return o;
 }
 
@@ -97,4 +97,25 @@ POut pileVS(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 float4 pilePS(POut i) : SV_Target {
     return float4(lerp(float3(0.784, 0.827, 0.902), float3(0.984, 0.988, 1.0), i.v), 1.0);
 }
+
+// Santa's visit: textured quads from the sprite atlas (premultiplied), each with a centre, half
+// size (negative x = mirrored), rotation, depth and a premultiplied tint. Ropes are thin quads
+// sampling the atlas's white block.
+struct Sprite { float2 c; float2 halfSize; float4 uv; float2 rot; float depth; float pad; float4 tint; };
+StructuredBuffer<Sprite> sprites : register(t4);
+Texture2D atlas : register(t5);
+SamplerState linearClamp : register(s0);
+struct SOut { float4 pos : SV_Position; float2 uv : UV; float4 tint : TINT; };
+SOut spriteVS(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    Sprite s = sprites[iid];
+    float2 corner = float2(vid & 1, vid >> 1);
+    float2 l = (corner * 2.0 - 1.0) * s.halfSize;
+    SOut o;
+    o.pos = toNDC(s.c + float2(l.x * s.rot.x - l.y * s.rot.y, l.x * s.rot.y + l.y * s.rot.x));
+    o.pos.z = s.depth;
+    o.uv = lerp(s.uv.xy, s.uv.zw, corner);
+    o.tint = s.tint;
+    return o;
+}
+float4 spritePS(SOut i) : SV_Target { return atlas.Sample(linearClamp, i.uv) * i.tint; }
 "#;

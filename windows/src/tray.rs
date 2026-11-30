@@ -23,12 +23,15 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;     // NINF_KEY: Enter on the focused
 const ICON_ID: u32 = 1;
 
 /// What the user picked in the menu.
-pub enum Pick { Snow, Snowfall(usize), Wind(usize), Clear, Hide, Login, Quit }
+pub enum Pick { Snow, Snowfall(usize), Wind(usize), Clear, Santa, SendSanta, Hide, Login, Quit }
+const ID_FOUND: u32 = 40;         // + index (greyed rows: the collection)
 
 const ID_SNOW: u32 = 1;
 const ID_SNOWFALL: u32 = 10;      // + index
 const ID_WIND: u32 = 20;          // + index
 const ID_CLEAR: u32 = 30;
+const ID_SANTA: u32 = 33;
+const ID_SEND_SANTA: u32 = 34;
 const ID_HIDE: u32 = 31;
 const ID_LOGIN: u32 = 32;
 const ID_QUIT: u32 = 99;
@@ -130,6 +133,18 @@ impl Tray {
             sub("Snowfall", ID_SNOWFALL, &SNOWFALL.map(|x| x.0), s.snowfall);
             sub("Wind", ID_WIND, &WIND.map(|x| x.0), s.wind);
             add(m, ID_CLEAR, "Clear All Snow", false);
+            add(m, ID_SANTA, "Santa Visits", s.santa);
+            add(m, ID_SEND_SANTA, "Send Santa Now", false);
+            // The collection: what came out of the gifts so far.
+            let found = CreatePopupMenu().unwrap_or_default();
+            for (i, sp) in crate::visit::SURPRISES.iter().enumerate() {
+                let n = s.found[i];
+                let row = if n > 0 { format!("{}  \u{d7}{n}", sp.name()) } else { format!("{}  (not found yet)", sp.name()) };
+                let wide: Vec<u16> = row.encode_utf16().chain(Some(0)).collect();
+                let _ = AppendMenuW(found, MF_STRING | MF_GRAYED, (ID_FOUND + i as u32) as usize, PCWSTR(wide.as_ptr()));
+            }
+            let title: Vec<u16> = format!("Gifts Opened: {}", s.found.iter().sum::<u32>()).encode_utf16().chain(Some(0)).collect();
+            let _ = AppendMenuW(m, MF_POPUP, found.0 as usize, PCWSTR(title.as_ptr()));
             add(m, ID_HIDE, "Hide from Screen Sharing", s.hide_from_sharing);
             add(m, ID_LOGIN, "Launch at Login", crate::settings::launch_at_login());
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -145,6 +160,8 @@ impl Tray {
             match id {
                 ID_SNOW => Some(Pick::Snow),
                 ID_CLEAR => Some(Pick::Clear),
+                ID_SANTA => Some(Pick::Santa),
+                ID_SEND_SANTA => Some(Pick::SendSanta),
                 ID_HIDE => Some(Pick::Hide),
                 ID_LOGIN => Some(Pick::Login),
                 ID_QUIT => Some(Pick::Quit),

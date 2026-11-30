@@ -10,10 +10,31 @@ let names = ["sleigh", "reindeer-0", "reindeer-1", "reindeer-2", "parachute", "s
              "sleigh-wave-0", "sleigh-wave-1", "snow-bottom", "snow-mid-0", "snow-mid-1", "snow-head",
              "splat-0", "splat-1", "smear", "snowball", "snow-throw-0", "snow-throw-1", "star", "streak"]
     + (0..<4).flatMap { s in (0..<6).map { "gift-\(s)-\($0)" } }      // shape × wrapping
+    + ["caption"]                     // "Make a wish", drawn here (Windows has no rounded font to draw it with)
 let pad = 2, atlasW = 1024
 
 struct Entry { let name: String; let image: NSImage; let w: Int; let h: Int; var x = 0, y = 0 }
+/// The wishing star's caption at 2 px per point: 52 pt rounded bold, cream, with a warm glow (as VisitView draws it).
+func caption() -> NSImage {
+    let base = NSFont.systemFont(ofSize: 104, weight: .bold)
+    let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 104) } ?? base
+    let shadow = NSShadow(); shadow.shadowColor = NSColor(calibratedRed: 1, green: 0.85, blue: 0.5, alpha: 0.7); shadow.shadowBlurRadius = 28
+    let text = NSAttributedString(string: "Make a wish", attributes: [.font: font, .foregroundColor: NSColor(calibratedRed: 1, green: 0.96, blue: 0.88, alpha: 1), .shadow: shadow])
+    let size = text.size(), glow: CGFloat = 40
+    let (w, h) = (Int((size.width + 2 * glow).rounded(.up)), Int((size.height + 2 * glow).rounded(.up)))
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    text.draw(at: NSPoint(x: glow, y: glow))
+    NSGraphicsContext.restoreGraphicsState()
+    let img = NSImage(size: NSSize(width: CGFloat(w) / pxPerUnit, height: CGFloat(h) / pxPerUnit))   // so the packer sizes it w × h px
+    img.addRepresentation(rep)
+    return img
+}
+
 var entries = names.map { n -> Entry in
+    if n == "caption" { let img = caption(); return Entry(name: n, image: img, w: Int((img.size.width * pxPerUnit).rounded()), h: Int((img.size.height * pxPerUnit).rounded())) }
     guard let img = NSImage(contentsOfFile: "\(n).svg") else { fatalError("can't read \(n).svg") }
     return Entry(name: n, image: img, w: Int((img.size.width * pxPerUnit).rounded(.up)), h: Int((img.size.height * pxPerUnit).rounded(.up)))
 }

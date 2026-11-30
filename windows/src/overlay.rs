@@ -48,11 +48,14 @@ impl Overlay {
             RegisterClassExW(&class);
         });
         let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+        // The window is 1 px shorter than the monitor (the swap chain isn't; the last row is clipped):
+        // a topmost window covering the whole monitor is what Windows takes for a full-screen app, and
+        // it then holds back notifications and reports "busy" to every app (measured: state 5 -> 2).
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
                 w!("SnowdriftOverlay"), w!("Snowdrift"), WS_POPUP,
-                rect.left, rect.top, w as i32, h as i32, None, None, hinstance, None)?
+                rect.left, rect.top, w as i32, h as i32 - 1, None, None, hinstance, None)?
         };
         unsafe {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;

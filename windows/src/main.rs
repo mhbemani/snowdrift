@@ -6,13 +6,20 @@
 //!   --lead L           predict window positions L frames ahead, 0–5 (default 1)
 //!   --snowrate R       pile growth speed multiplier, 0–100 (default 1; 20 to see piles quickly)
 //!   --log              print why snow leaves a window
+//!   --santa S          send Santa S seconds after start (otherwise he comes every 20–45 minutes)
+//!   --santa-every S    a visit every S seconds, for testing (only one sleigh flies at a time)
+//!   --surprise NAME    every gift brings this (snowman, blizzard, snowball, wish, encore)
+//!   --surprise-cycle   gifts bring the surprises in turn
+//!   --auto-open S      landed gifts open themselves after S seconds (snowmen get pushed 3 s later)
 //!   --selftest         check the physics invariants (same scenarios as macOS) and exit
-//!   --render-test P    draw a few seconds of snow off-screen, save the last frame as a BMP, exit
+//!   --render-test P    draw snow, then a Santa visit, off-screen; save BMPs (P, P-team, P-gift), exit
 //!   --track-test       move and minimize two test windows, print what the tracker sees, exit
 //!   --bench S          run the whole frame pipeline off-screen for S seconds, print CPU and memory
 //! The last four work without a desktop (e.g. over SSH).
 
+mod atlas;
 mod desktop;
+mod giftwin;
 mod gpu;
 mod model;
 mod overlay;
@@ -22,6 +29,7 @@ mod settings;
 mod shaders;
 mod snowpack;
 mod tray;
+mod visit;
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -32,7 +40,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use gpu::{Gpu, Occ, Offscreen, PileDraw, Scene, ScreenRenderer};
+use gpu::{Gpu, Occ, Offscreen, PileDraw, Scene, ScreenRenderer, SpriteGpu};
 use model::{Rect, ScreenInfo, SurfaceKey};
 use overlay::Overlay;
 use settings::{Settings, SNOWFALL, WIND};
@@ -40,7 +48,8 @@ use snowpack::{FrameInput, Snowpack, TrackedWindow};
 
 /// Command-line options, clamped to safe ranges.
 struct Options {
-    seconds: Option<f64>, fps: u32, lead: f32, snow_rate: f32, log: bool,
+    seconds: Option<f64>, fps: u32, lead: f32, snow_rate: f32, log: bool, santa: Option<f64>, santa_every: Option<f64>,
+    surprise: Option<visit::Surprise>, surprise_cycle: bool, auto_open: Option<f64>,
     selftest: bool, render_test: Option<String>, track_test: bool, bench: Option<f64>,
 }
 
@@ -55,17 +64,24 @@ impl Options {
             fps: num("--fps").map(|f| f.clamp(1.0, 120.0) as u32).unwrap_or(60),
             lead: num("--lead").map(|l| l.clamp(0.0, 5.0) as f32).unwrap_or(1.0),
             snow_rate: num("--snowrate").map(|r| r.clamp(0.0, 100.0) as f32).unwrap_or(1.0),
+            santa: num("--santa").map(|s| s.clamp(0.0, 3600.0)),
+            santa_every: num("--santa-every").map(|s| s.clamp(1.0, 3600.0)),
+            surprise: value("--surprise").and_then(|s| visit::Surprise::parse(&s)), surprise_cycle: flag("--surprise-cycle"),
+            auto_open: num("--auto-open").map(|s| s.clamp(0.0, 600.0)),
             log: flag("--log"), selftest: flag("--selftest"), render_test: value("--render-test"), track_test: flag("--track-test"),
             bench: num("--bench").map(|s| s.clamp(1.0, 600.0)),
         }
     }
 }
 
-/// What one screen draws: occluders, piles, lumps and its landing map, in its local DIPs.
-fn build_scene(sp: &Snowpack, index: usize, scene: &mut Scene) {
-    scene.occluders.clear(); scene.piles.clear(); scene.heights.clear(); scene.clumps.clear();
+/// What one screen draws: occluders, piles, lumps, its landing map and Santa's visit, in its local DIPs.
+fn build_scene(sp: &Snowpack, index: usize, items: &[visit::Item], scene: &mut Scene) {
+    scene.occluders.clear(); scene.piles.clear(); scene.heights.clear(); scene.clumps.clear(); scene.sprites.clear();
     let Some(screen) = sp.screens.get(index).map(|s| s.frame) else { return };
     let (ox, oy) = (screen.x, screen.y);
+    for (r, depth) in &sp.covers {
+        scene.occluders.push(Occ { r: [r.x - ox, r.y - oy, r.w, r.h], depth: *depth, pad: [0.0; 3] });
+    }
     for s in &sp.surfaces {
         if let SurfaceKey::Ground(g) = s.key { if g != index { continue; } } else {
             scene.occluders.push(Occ { r: [s.x - ox, s.y - oy, s.width, s.height], depth: s.depth, pad: [0.0; 3] });
@@ -86,6 +102,61 @@ fn build_scene(sp: &Snowpack, index: usize, scene: &mut Scene) {
     }
     scene.maps.clear();
     scene.maps.extend_from_slice(&sp.maps[index]);
+    visit_sprites(items, screen, &mut scene.sprites);
+}
+
+/// Santa's visit as GPU sprites for one screen: atlas UVs, premultiplied tints; each rope becomes 8
+/// thin segments along its curve, sampling the atlas's white block.
+fn visit_sprites(items: &[visit::Item], screen: Rect, out: &mut Vec<SpriteGpu>) {
+    let [aw, ah] = atlas::ATLAS_SIZE;
+    let near = |x: f32, y: f32| x > screen.x - 200.0 && x < screen.max_x() + 200.0 && y > screen.y - 200.0 && y < screen.max_y() + 200.0;
+    for item in items {
+        match item {
+            visit::Item::Sprite(s) => {
+                if !near(s.x, s.y) { continue; }
+                let [x, y, w, h] = atlas::RECTS[s.art];
+                let (a, k) = (s.alpha, s.alpha * s.shade);
+                out.push(SpriteGpu {
+                    c: [s.x - screen.x, s.y - screen.y], half: [s.w / 2.0, s.h / 2.0],
+                    uv: [x / aw, y / ah, (x + w) / aw, (y + h) / ah], rot: [s.angle.cos(), s.angle.sin()],
+                    depth: s.depth, pad: 0.0, tint: [k, k, k, a],
+                });
+            }
+            visit::Item::Shade { alpha, rect } => {               // the wishing star's darker sky, on its screen
+                if (rect.x + rect.w / 2.0 - (screen.x + screen.w / 2.0)).abs() > 1.0 || (rect.y + rect.h / 2.0 - (screen.y + screen.h / 2.0)).abs() > 1.0 { continue; }
+                let [wu, wv] = atlas::WHITE;
+                out.push(SpriteGpu {
+                    c: [rect.w / 2.0, rect.h / 2.0], half: [rect.w / 2.0, rect.h / 2.0], uv: [wu / aw, wv / ah, wu / aw, wv / ah], rot: [1.0, 0.0],
+                    depth: 0.0, pad: 0.0, tint: [0.02 * alpha, 0.04 * alpha, 0.1 * alpha, *alpha],
+                });
+            }
+            visit::Item::Caption { alpha, x, y, size } => {      // "Make a wish", baked into the atlas at 2 px per DIP
+                if !near(*x, *y) { continue; }
+                let [cx, cy, cw, ch] = atlas::RECTS[visit::CAPTION];
+                let k = size / 52.0 / 2.0;
+                out.push(SpriteGpu {
+                    c: [x - screen.x, y - screen.y], half: [cw * k / 2.0, ch * k / 2.0], uv: [cx / aw, cy / ah, (cx + cw) / aw, (cy + ch) / ah],
+                    rot: [1.0, 0.0], depth: 0.0, pad: 0.0, tint: [*alpha; 4],
+                });
+            }
+            visit::Item::Rope(r) => {
+                if !near(r.a.x, r.a.y) { continue; }
+                let (color, width) = if r.far { ([0.66, 0.47, 0.16], 1.3) } else { ([0.79, 0.54, 0.17], 1.6) };
+                let [wu, wv] = atlas::WHITE;
+                let at = |t: f32| r.a * ((1.0 - t) * (1.0 - t)) + r.c * (2.0 * (1.0 - t) * t) + r.b * (t * t);
+                for i in 0..8 {
+                    let (p, q) = (at(i as f32 / 8.0), at((i + 1) as f32 / 8.0));
+                    let d = q - p;
+                    let len = d.x.hypot(d.y).max(0.01);
+                    out.push(SpriteGpu {
+                        c: [(p.x + q.x) / 2.0 - screen.x, (p.y + q.y) / 2.0 - screen.y], half: [len / 2.0 + 0.5, width / 2.0],
+                        uv: [wu / aw, wv / ah, wu / aw, wv / ah], rot: [d.x / len, d.y / len],
+                        depth: 0.0, pad: 0.0, tint: [color[0], color[1], color[2], 1.0],
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Off-screen check: 5 s of snow on a 640×400 scene with a ledge, saved as a BMP.
@@ -101,13 +172,65 @@ fn render_test(path: &str) -> Result<()> {
     for frame in 0..300 { renderer.draw(&mut gpu, &target.rtv, &target.dsv, target.px, frame as f32 * dt, dt, &scene)?; }
     target.save_bmp(&gpu, path, [40, 60, 90])?;
     println!("saved {path} (landing rate {:.1}/s)", renderer.landing_rate);
+
+    // Santa: a visit over a window, through the real sprite pass: the team mid-flight, then the gift
+    // on the window. (Windows only write depth here, so the window shows as the snow pile on its top.)
+    let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 640.0, h: 400.0 }, landing_rate: renderer.landing_rate };
+    let mut sp = Snowpack::new(vec![screen], 0.0, 20.0, 38.0);
+    let win = [TrackedWindow { id: 7, frame: Rect { x: 170.0, y: 300.0, w: 320.0, h: 90.0 }, vx: 0.0, vy: 0.0 }];
+    let mut visit = visit::Visit::new(3);
+    visit.window_chance = 1.0;                       // aim at the window
+    visit.send_now(Some(0.0));
+    let mut items = Vec::new();
+    let mut scene = Scene::default();
+    let shots = [(1.6, "team"), (10.0, "gift")];
+    let mut k = 0;
+    for i in 1..=(10 * 60) {
+        let t = i as f64 / 60.0;
+        sp.frame(t, &FrameInput { windows: &win, taskbar: None, full_screen_hint: false, mouse: (-100.0, -100.0) });
+        visit.frame(t, &mut sp, 6.0);
+        if k < shots.len() && t >= shots[k].0 {
+            gpu.want_atlas(true);
+            visit.items(&mut items);
+            build_scene(&sp, 0, &items, &mut scene);
+            renderer.draw(&mut gpu, &target.rtv, &target.dsv, target.px, t as f32, dt, &scene)?;
+            let p = path.replace(".bmp", &format!("-{}.bmp", shots[k].1));
+            target.save_bmp(&gpu, &p, [40, 60, 90])?;
+            println!("saved {p} ({} sprites)", scene.sprites.len());
+            k += 1;
+        }
+    }
+
+    // Window jumps (what Chrome does when it opens, maximizes or restores): a snowy window
+    // maximizes, comes back, then jumps 150 down; frames right after each jump.
+    let mut sp = Snowpack::new(vec![screen], 1.0 / 60.0, 60.0, 38.0);
+    let normal = Rect { x: 100.0, y: 150.0, w: 440.0, h: 200.0 };
+    let events = [(0.0, normal), (20.0, Rect { x: 0.0, y: 0.0, w: 640.0, h: 400.0 }), (24.0, normal), (34.0, Rect { y: 300.0, ..normal })];
+    let shots = [20.05, 20.3, 20.8, 34.02, 34.1, 34.3, 34.8];
+    let (mut k, mut prev, mut v) = (0, normal, (0.0f32, 0.0f32));
+    for i in 1..=(35 * 60) {
+        let t = i as f64 / 60.0;
+        let frame = events.iter().rev().find(|e| t >= e.0).unwrap().1;
+        v = (v.0 * 0.5 + (frame.x - prev.x) * 60.0 * 0.5, v.1 * 0.5 + (frame.y - prev.y) * 60.0 * 0.5);   // as the tracker smooths it
+        prev = frame;
+        let win = [TrackedWindow { id: 9, frame, vx: v.0, vy: v.1 }];
+        sp.frame(t, &FrameInput { windows: &win, taskbar: None, full_screen_hint: false, mouse: (-100.0, -100.0) });
+        if k < shots.len() && t >= shots[k] {
+            build_scene(&sp, 0, &[], &mut scene);
+            renderer.draw(&mut gpu, &target.rtv, &target.dsv, target.px, t as f32, dt, &scene)?;
+            let p = path.replace(".bmp", &format!("-jump-{:.2}.bmp", shots[k]));
+            target.save_bmp(&gpu, &p, [40, 60, 90])?;
+            println!("saved {p}");
+            k += 1;
+        }
+    }
     Ok(())
 }
 
 /// CPU and memory of the full per-frame work: the snow model with a window sliding back and forth
 /// and the pointer plowing, plus drawing a 1920×1080 screen on the GPU, paced at `fps`. (The live
 /// overlay adds only DirectComposition's Present.)
-fn bench(seconds: f64, fps: u32) -> Result<()> {
+fn bench(seconds: f64, fps: u32, opts: &Options) -> Result<()> {
     use windows::Win32::System::ProcessStatus::*;
     let cpu = || unsafe {
         let (mut a, mut b, mut k, mut u) = Default::default();
@@ -117,9 +240,15 @@ fn bench(seconds: f64, fps: u32) -> Result<()> {
     };
     let mut gpu = Gpu::new()?;
     let target = Offscreen::new(&gpu, 1920, 1080)?;
-    let renderer = ScreenRenderer::new(&gpu, [1920.0, 1080.0], 1.0, 6.0, 7)?;
+    let mut renderer = ScreenRenderer::new(&gpu, [1920.0, 1080.0], 1.0, 6.0, 7)?;
     let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, landing_rate: renderer.landing_rate };
     let mut sp = Snowpack::new(vec![screen], 1.0 / fps as f32, 20.0, 38.0);
+    // With --santa-every: Santa's visits and their surprises too (gifts open themselves).
+    let mut visit = visit::Visit::new(7);
+    visit.enabled = opts.santa_every.is_some();
+    if let Some(s) = opts.santa_every { visit.test_interval = Some(s); visit.send_now(Some(1.0)); }
+    (visit.forced_surprise, visit.cycle_surprises, visit.auto_open) = (opts.surprise, opts.surprise_cycle, opts.auto_open.or(Some(1.0)));
+    let mut items = Vec::new();
     let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
     let mut scene = Scene::default();
     let start = Instant::now();
@@ -138,7 +267,15 @@ fn bench(seconds: f64, fps: u32) -> Result<()> {
         ];
         let mouse = (1150.0 + 600.0 * ((t * 0.3).fract() as f32), 255.0);
         sp.frame(t, &FrameInput { windows: &windows, taskbar, full_screen_hint: false, mouse });
-        build_scene(&sp, 0, &mut scene);
+        if visit.enabled {
+            visit.frame(t, &mut sp, 6.0);
+            visit.found.clear();
+            sp.growth_boost = 1.0 + 49.0 * visit.blizzard();
+            renderer.set_blizzard(&gpu, visit.blizzard());
+            if gpu.want_atlas(visit.is_active()) { trim_memory(); }
+            visit.items(&mut items);
+        }
+        build_scene(&sp, 0, &items, &mut scene);
         renderer.draw(&mut gpu, &target.rtv, &target.dsv, target.px, t as f32, dt.min(0.1), &scene)?;
         frames += 1;
     }
@@ -211,7 +348,7 @@ fn main() -> Result<()> {
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     if let Some(path) = &opts.render_test { return render_test(path); }
     if opts.track_test { return track_test(); }
-    if let Some(s) = opts.bench { return bench(s, opts.fps); }
+    if let Some(s) = opts.bench { return bench(s, opts.fps, &opts); }
     if opts.selftest {
         let screen = ScreenInfo { frame: Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }, landing_rate: 9.0 };
         let mut sp = Snowpack::new(vec![screen], 1.0 / 60.0, 1.0, 38.0);
@@ -227,6 +364,7 @@ fn main() -> Result<()> {
 struct App {
     gpu: Option<Gpu>, overlays: Vec<Overlay>, layout: Vec<(RECT, f32)>, scale: f32,
     snowpack: Snowpack, settings: Settings, snow_on: bool, last_error: String,
+    visit: visit::Visit, items: Vec<visit::Item>, gifts: giftwin::GiftWindows, now: f64,
 }
 
 impl App {
@@ -275,6 +413,8 @@ impl App {
             Snowfall(i) => { self.settings.snowfall = i; self.rebuild(); }
             Wind(i) => { self.settings.wind = i; for o in &mut self.overlays { o.renderer.wind = WIND[i].1; } }
             Clear => self.snowpack.clear_all(),
+            Santa => { self.settings.santa ^= true; self.visit.enabled = self.settings.santa; }
+            SendSanta => self.visit.send_now(Some(self.now + 1.0)),
             Hide => { self.settings.hide_from_sharing ^= true; for o in &self.overlays { o.set_hidden_from_capture(self.settings.hide_from_sharing); } }
             Login => settings::set_launch_at_login(!settings::launch_at_login()),
             Quit => return false,
@@ -293,10 +433,20 @@ fn run(opts: &Options) -> Result<()> {
     let per_cm = monitors.first().map(desktop::dips_per_cm).unwrap_or(38.0);
     let mut snowpack = Snowpack::new(Vec::new(), opts.lead / opts.fps as f32, opts.snow_rate, per_cm);
     snowpack.debug_log = opts.log;
-    let mut app = App { gpu: None, overlays: Vec::new(), layout: Vec::new(), scale: 1.0, snowpack, settings: Settings::load(), snow_on: true, last_error: String::new() };
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+    let mut app = App { gpu: None, overlays: Vec::new(), layout: Vec::new(), scale: 1.0, snowpack, settings: Settings::load(), snow_on: true,
+                        last_error: String::new(), visit: visit::Visit::new(seed), items: Vec::new(), gifts: Default::default(), now: 0.0 };
+    app.visit.enabled = app.settings.santa;
+    if let Some(s) = opts.santa { app.visit.send_now(Some(s)); }
+    if let Some(s) = opts.santa_every { app.visit.test_interval = Some(s); app.visit.send_now(Some(s)); }
+    (app.visit.forced_surprise, app.visit.cycle_surprises, app.visit.auto_open) = (opts.surprise, opts.surprise_cycle, opts.auto_open);
+    if opts.log { println!("shell state before our overlays exist: {}", desktop::full_screen().1); }
     app.rebuild();
+    if opts.log { println!("shell state with our overlays shown: {}", desktop::full_screen().1); }
     let tray = tray::Tray::new()?;
     let mut tracker = desktop::Tracker::new();
+    tracker.log = opts.log;
+    if opts.log { desktop::dump_windows(app.scale); }
     if let Some(g) = &app.gpu { println!("{} screen(s) at {:.2}x, device: {}", app.overlays.len(), app.scale, if g.software { "software (WARP)" } else { "graphics card" }); }
 
     // Frame pacing: a high-resolution waitable timer (no global timer-resolution change); between
@@ -328,8 +478,11 @@ fn run(opts: &Options) -> Result<()> {
         last = now;
 
         if t - last_check >= 1.0 {
+            let first = last_check < 0.0;
             last_check = t;
-            taskbar = desktop::taskbar(app.scale); full_screen = desktop::full_screen();
+            let (bar, (fs, state)) = (desktop::taskbar(app.scale), desktop::full_screen());
+            if opts.log && (first || bar != taskbar || fs != full_screen) { println!("[{t:.2}] taskbar {bar:?}, full screen {fs} (shell state {state})"); }
+            (taskbar, full_screen) = (bar, fs);
             screensaver = desktop::screensaver_running(); saver = desktop::energy_saver();
             let layout: Vec<(RECT, f32)> = desktop::monitors().iter().map(|m| (m.rect, m.scale)).collect();
             if layout != app.layout || (app.overlays.is_empty() && !layout.is_empty()) { app.rebuild(); }
@@ -338,16 +491,31 @@ fn run(opts: &Options) -> Result<()> {
 
         paused = !app.snow_on || app.overlays.is_empty() || screensaver
             || tray::LOCKED.load(Ordering::Relaxed) || tray::DISPLAY_OFF.load(Ordering::Relaxed);
-        if paused { continue; }
+        if paused { app.gifts.update(&[], app.scale); continue; }          // no click targets while nothing shows
 
         let (mouse, down) = desktop::mouse(app.scale);
         let windows = tracker.poll(t, down, app.scale).to_vec();
         app.snowpack.frame(t, &FrameInput { windows: &windows, taskbar, full_screen_hint: full_screen, mouse });
+        app.now = t;
+        app.visit.frame(t, &mut app.snowpack, WIND[app.settings.wind].1);
+        if !app.visit.found.is_empty() {                                   // the collection
+            for s in std::mem::take(&mut app.visit.found) { app.settings.found[s as usize] += 1; }
+            app.settings.save();
+        }
+        let blizzard = app.visit.blizzard();
+        app.snowpack.growth_boost = 1.0 + 49.0 * blizzard;
+        for e in giftwin::events() {
+            match e { giftwin::Event::Click(id) => app.visit.open(id), giftwin::Event::Hover(id, on) => app.visit.set_hover(id, on) }
+        }
+        app.gifts.update(&app.visit.clickable(), app.scale);
+        app.visit.items(&mut app.items);
         let time = (t % 3600.0) as f32;          // wraps hourly: f32 keeps sub-ms precision
         let gpu = app.gpu.as_mut().unwrap();
+        if gpu.want_atlas(app.visit.is_active()) { trim_memory(); }      // the visit is over: back to idle memory
+        for o in &mut app.overlays { o.renderer.set_blizzard(gpu, blizzard); }
         let mut lost = None;
         for (i, o) in app.overlays.iter().enumerate() {
-            build_scene(&app.snowpack, i, &mut scene);
+            build_scene(&app.snowpack, i, &app.items, &mut scene);
             if let Err(e) = o.present(gpu, time, dt, &scene) { lost = Some(e); break; }
         }
         // Device lost (driver update, GPU reset): start over with a new device at the next check.

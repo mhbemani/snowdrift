@@ -4,7 +4,7 @@ Snow that falls over your whole desktop (macOS and Windows), piles up on your wi
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
-> 1.0 is out for macOS and Windows 11: download from [Releases](../../releases).
+> 1.1 (with Santa) is out for macOS and Windows 11: download from [Releases](../../releases).
 
 ## Status
 
@@ -17,8 +17,8 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M4 | Mouse pushes and compacts snow; slab physics, sideways friction, fading lumps | ✅ |
 | M5 | Menu bar settings, multiple monitors, pause rules | ✅ |
 | M6 | Packaged .app, launch at login, signed release | ✅ |
-| M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS 1.1 · Windows in progress |
-| M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, Santa's encore; a collection in the menu | ✅ macOS 1.1 · Windows in progress |
+| M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS 1.1 · Windows 1.1 |
+| M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, Santa's encore; a collection in the menu | ✅ macOS 1.1 · Windows 1.1 |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
@@ -57,7 +57,7 @@ Works on Apple Silicon and Intel Macs with macOS 14 or later. It asks for no per
 
 ### Windows
 
-1. Download `Snowdrift-windows-1.0.0.zip` from [Releases](../../releases) and unzip it anywhere (it's portable: one exe, nothing to install).
+1. Download `Snowdrift-windows-1.1.0.zip` from [Releases](../../releases) and unzip it anywhere (it's portable: one exe, nothing to install).
 2. Double-click **Snowdrift.exe**. The first time, Windows SmartScreen may say it protected your PC (the exe isn't code-signed): click **More info → Run anyway**.
 3. A ❄ appears in the tray (bottom-right; under **^** if hidden): the same menu as on the Mac. Tick **Launch at Login** there if you want it every day.
 
@@ -96,13 +96,13 @@ cd macos && swift run -c release Snowdrift
 
 The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
 
-**Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
+**Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock (or taskbar) or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
 
 | Surprise | Odds | What happens |
 |---|---|---|
 | Round snowman | 30% | stands on the window and waves; after 2 s, push him with the mouse and his snowballs tumble off and shatter into snow; melts after 4 minutes |
 | Blizzard | 25% | 37 seconds of heavy, windy snow, five times as thick; piles grow fifty times as fast |
-| Snowball fight | 25% | a snowman on the Dock throws one at you: it splats on the glass, clings, slides down and drops into the snow; he stays |
+| Snowball fight | 25% | a snowman on the Dock or taskbar throws one at you: it splats on the glass, clings, slides down and drops into the snow; he stays |
 | Wishing star | 12% | the sky darkens, a star streaks across shedding glitter, and "Make a wish" fades in |
 | Santa's encore | 8% | he comes back for a second pass, waving |
 
@@ -138,11 +138,12 @@ Windows files, under `windows/src/` unless noted (same physics and self-check sc
 | `snowpack.rs`, `model.rs`, `physics.rs` | the snow, ported line for line from Swift |
 | `gpu.rs`, `shaders.rs`, `overlay.rs` | Direct3D 11 drawing, HLSL, one DirectComposition overlay per monitor |
 | `tray.rs`, `settings.rs` | tray menu, lock/display-off events, `snowdrift.ini`, Launch at Login |
+| `visit.rs`, `giftwin.rs`, `atlas.rs` | Santa's visit and the surprises (ported from Swift), the gifts' click windows, the generated sprite-sheet rects |
 | `selftest.rs` | `--selftest` |
 | `windows/build.rs` | links the icon into the exe |
 | `windows/sync.sh`, `test.sh`, `package.sh` | build, check and zip on the Windows test machine over SSH |
 
-Windows: measured 0.9% of one CPU core and a 16.8 MB working set at 60 fps (`--bench`, RTX 3070 laptop, 1080p).
+Windows: measured 0.5–1.2% of one CPU core and a 17 MB working set at 60 fps (`--bench`, laptops with RTX graphics, 1080p; the range is background load). With a Santa visit every 15 s and every surprise in turn, about 1.5%; the sprite sheet is loaded only during a visit, and memory goes back down afterwards. The overlay window is one pixel shorter than the screen, because Windows treats a topmost window covering a whole monitor as a full-screen app (and then holds back notifications).
 
 ## Tech
 
