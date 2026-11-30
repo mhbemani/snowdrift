@@ -297,8 +297,9 @@ final class VisitView {
     }
 }
 
-/// The landed gift's click target: nearly invisible (the window server skips fully clear pixels,
-/// so it's filled at 1% alpha), a hand cursor, a hover lift.
+/// The landed gift's click target, a hand cursor, a hover lift. No fill: the window server passes
+/// clicks through fully clear pixels, so the gift's own pixels are what take the click (a 1% white
+/// fill to widen it showed as a faint lighter box around the gift on dark wallpapers).
 private final class GiftButton: NSView {
     var onClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
@@ -306,7 +307,6 @@ private final class GiftButton: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = CGColor(gray: 1, alpha: 0.01)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
     }

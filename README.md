@@ -47,7 +47,7 @@ Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depen
 
 ### macOS
 
-1. Download `Snowdrift-1.0.0.zip` from [Releases](../../releases) and unzip it.
+1. Download `Snowdrift-1.1.1.zip` from [Releases](../../releases) and unzip it.
 2. Move **Snowdrift.app** to your Applications folder.
 3. Open it. The first time, macOS says it can't check the app (it's signed by me, not notarized by Apple):
    open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. You only do this once.
@@ -66,7 +66,7 @@ Windows 11 (Windows 10 should work), x64, any DirectX 11.1 graphics. Settings ar
 ## Build
 
 ```bash
-macos/scripts/build-app.sh 1.0.0      # → macos/dist/Snowdrift.app and Snowdrift-1.0.0.zip (universal, ad-hoc signed)
+macos/scripts/build-app.sh 1.1.1      # → macos/dist/Snowdrift.app and Snowdrift-1.1.1.zip (universal, ad-hoc signed)
 ```
 
 With a paid Apple developer account, set `SIGN_ID="Developer ID Application: …"` before running it (then notarize the zip with `notarytool`).
