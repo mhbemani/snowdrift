@@ -167,7 +167,7 @@ final class Snowpack {
             }
             next.append(Surface(key: .window(w.id), x: f.minX, y: f.minY, width: f.width, height: f.height,
                                 depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax,
-                                radius: Physics.cornerRadius, vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
+                                radius: Physics.windowCornerRadius, continuous: true, vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
         }
         if let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
             next.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
@@ -357,6 +357,11 @@ final class Snowpack {
                 guard pile.mean < Physics.fullAt * mapSurfaces[k].maxHeight else { continue }
                 let x = Float(s.frame.minX) + (Float(j) + Float.random(in: 0..<1)) * Float(s.frame.width) / Float(Physics.mapSize)
                 pile.deposit(col: Int((x - Float(mapSurfaces[k].x)) / Physics.colW), mass: volume)
+                // Snow sifts under the Dock too: the ground below it fills like the rest of the bottom
+                // (the Dock hides what's behind it; the strip under it shows).
+                if mapSurfaces[k].key == .dock, let ground = piles[.ground(si)], ground.mean < Physics.fullAt * Physics.groundMax {
+                    ground.deposit(col: Int((x - Float(s.frame.minX)) / Physics.colW), mass: volume)
+                }
                 mapsDirty = true
             }
         }

@@ -71,6 +71,12 @@ final class Controller: NSObject {
     }
     private lazy var load = LoadWatch(meter: gpu.meter)
     private let busyNotice = BusyNotice()
+    private let dockNotice = DockAccessNotice()
+    /// The user chose Allow for the exact Dock (so a later loss of the permission is worth one more ask).
+    private var dockAccessWanted: Bool {
+        get { defaults.bool(forKey: "dockAccessWanted") }
+        set { defaults.set(newValue, forKey: "dockAccessWanted") }
+    }
     private var busyStreak = 0
     private var busyQuietUntil: CFTimeInterval = 0
     /// CPU or GPU % that counts as busy (`--busy-at P` lowers it to see the notice in tests).
@@ -96,8 +102,34 @@ final class Controller: NSObject {
         observeSystem()
         busyNotice.onQuit = { NSApp.terminate(nil) }
         busyNotice.onNeverAgain = { [weak self] in self?.warnWhenBusy = false; self?.buildMenu() }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkLoad() } }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkLoad(); self?.readDock() } }
         RunLoop.main.add(timer, forMode: .common)
+        offerDockAccess()
+    }
+
+    /// The exact Dock, when Accessibility is allowed: re-read every 2 s (a tenth of a millisecond).
+    private func readDock() {
+        guard dock.readExact() else { return }
+        snowpack.dockChanged()
+        if snowpack.debugLog { print("dock: \(dock.exact.map { "exact \($0)" } ?? "estimated (no Accessibility)") → platter \(snowpack.dockRect.map { "\($0)" } ?? "none")") }
+        buildMenu()
+    }
+
+    /// The one-time offer: on first launch, and once per new version if it was allowed before but
+    /// macOS dropped it (self-signed updates look like a new app to macOS).
+    private func offerDockAccess() {
+        guard !DockInfo.accessAllowed else { return }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        let offered = defaults.string(forKey: "dockAccessOffered")
+        guard offered == nil || (dockAccessWanted && offered != version) else { return }
+        defaults.set(version, forKey: "dockAccessOffered")
+        dockNotice.onAllow = { [weak self] in self?.allowDockAccess() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.dockNotice.show() }
+    }
+
+    private func allowDockAccess() {
+        dockAccessWanted = true
+        DockInfo.requestAccess()
     }
 
     /// Every 2 s. Five busy readings in a row (10 s): the notice, then quiet for 30 minutes. Nothing
@@ -304,6 +336,9 @@ final class Controller: NSObject {
         }
         opened.submenu = found
         menu.addItem(opened)
+        let precise = item("Precise Dock…", #selector(preciseDock(_:)))
+        precise.state = DockInfo.accessAllowed ? .on : .off
+        menu.addItem(precise)
         let warn = item("Warn When Mac Is Busy", #selector(toggleWarn(_:)))
         warn.state = warnWhenBusy ? .on : .off
         menu.addItem(warn)
@@ -381,6 +416,15 @@ final class Controller: NSObject {
         }
         if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         buildMenu()
+    }
+
+    /// Off: asks macOS for Accessibility. On: opens its settings pane (only the user can switch it off).
+    @objc private func preciseDock(_ sender: NSMenuItem) {
+        if DockInfo.accessAllowed {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+        } else {
+            allowDockAccess()
+        }
     }
 
     @objc private func toggleWarn(_ sender: NSMenuItem) {

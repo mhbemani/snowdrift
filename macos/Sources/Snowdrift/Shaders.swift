@@ -101,7 +101,9 @@ fragment float4 occFragment() { return float4(0); }      // color writes are mas
 // line on the very edge (so it reads on white windows), a bright rim, light from the upper left on
 // the slopes, bluer deeper down, and a soft contact shadow at the base. Premultiplied output.
 // origin = this chunk's left x and the surface's top y; startX = chunk start within the surface
-struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; float lean; float squash; };
+struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; float lean; float squash; float continuous; };
+// Apple's continuous window corner (Physics.continuousCorner): drop / radius at d = (i + 0.5)/16 radii.
+constant float cornerTable[25] = { 0.9988, 0.6312, 0.4950, 0.4050, 0.3325, 0.2719, 0.2175, 0.1713, 0.1363, 0.1094, 0.0850, 0.0625, 0.0563, 0.0462, 0.0369, 0.0294, 0.0219, 0.0175, 0.0138, 0.0106, 0.0081, 0.0056, 0.0031, 0.0013, 0.0000 };
 struct POut { float4 pos [[position]]; float up; float top; float slope; };
 static float smoothH(constant float *h, int i, uint count) {
     const float w[7] = {1, 6, 15, 20, 15, 6, 1};
@@ -111,6 +113,11 @@ static float smoothH(constant float *h, int i, uint count) {
 }
 static float cornerBase(constant PileParams &p, float lx) {
     float d = min(lx, p.width - lx), base = 0.0;
+    if (p.continuous > 0.5 && p.radius > 0.0) {
+        float t = max(0.0, d / p.radius * 16.0 - 0.5);
+        int i = int(t);
+        return i >= 24 ? 0.0 : p.radius * mix(cornerTable[i], cornerTable[i + 1], t - float(i));
+    }
     if (d < p.radius) { float e = p.radius - max(d, 0.0); base = p.radius - sqrt(p.radius * p.radius - e * e); }
     return base;
 }

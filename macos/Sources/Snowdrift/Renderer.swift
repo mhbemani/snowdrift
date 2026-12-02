@@ -13,7 +13,7 @@ import MetalKit
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
 private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1 }   // 24 B, matches MSL
 private struct Occ { var r: SIMD4<Float>; var depth: Float; var p0: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
-private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash: Float }   // 40 B
+private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash, continuous: Float }   // 48 B
 
 enum GPUError: Error { case unavailable(String) }
 
@@ -169,7 +169,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
             var params = PileParams(origin: [Float(s.x) - ox + Float(start) * Physics.colW + p.slideOffset, Float(s.y) - oy - p.lift],
                                     colW: Physics.colW, depth: s.depth - 0.001, radius: s.radius,
                                     startX: Float(start) * Physics.colW, width: Float(s.width), count: UInt32(end - start),
-                                    lean: p.lean, squash: p.squash)
+                                    lean: p.lean, squash: p.squash, continuous: s.continuous ? 1 : 0)
             p.h.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + start * 4, length: (end - start) * 4, index: 0) }
             enc.setVertexBytes(&params, length: MemoryLayout<PileParams>.stride, index: 2)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: max(1, end - start - 1))

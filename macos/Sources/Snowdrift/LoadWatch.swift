@@ -101,15 +101,22 @@ final class BusyNotice: NSObject {
     func show(_ s: LoadWatch.Sample) {
         close()
         let width: CGFloat = 384
-        let content = Self.content(s, width: width, target: self)
-        let size = content.fittingSize
-        let frame = CGRect(x: 0, y: 0, width: width, height: size.height)
+        let p = Self.present(Self.content(s, width: width, target: self), width: width)
+        panel = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak p] in   // goes away by itself
+            if let p, self?.panel === p { self?.close() }
+        }
+    }
 
+    /// A frosted panel holding `content`, slid down into place at the top centre, under the menu bar,
+    /// without taking focus. Shared by Snowdrift's notices.
+    static func present(_ content: NSView, width: CGFloat) -> NSPanel {
+        let frame = CGRect(x: 0, y: 0, width: width, height: content.fittingSize.height)
         let glass = NSVisualEffectView(frame: frame)                // frosted, like a notification
         glass.material = .popover
         glass.blendingMode = .behindWindow
         glass.state = .active
-        glass.maskImage = Self.roundedMask(radius: 16)
+        glass.maskImage = roundedMask(radius: 16)
         content.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(content)
         NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
@@ -127,38 +134,29 @@ final class BusyNotice: NSObject {
         p.becomesKeyOnlyIfNeeded = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentView = glass
-        if let path = ProcessInfo.processInfo.environment["SNOWDRIFT_NOTICE_PNG"] { Self.save(glass, to: path) }   // tests
+        if let path = ProcessInfo.processInfo.environment["SNOWDRIFT_NOTICE_PNG"] { save(glass, to: path) }   // tests
         let vf = NSScreen.main?.visibleFrame ?? .zero                    // top centre, under the menu bar
         let end = CGPoint(x: vf.midX - width / 2, y: vf.maxY - 10 - frame.height)
         p.setFrameOrigin(CGPoint(x: end.x, y: end.y + 12))               // slides down into place
         p.alphaValue = 0
         p.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { c in                    // slides in and fades up
+        NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.25
             c.timingFunction = CAMediaTimingFunction(name: .easeOut)
             p.animator().setFrameOrigin(end)
             p.animator().alphaValue = 1
         }
-        panel = p
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak p] in   // goes away by itself
-            if let p, self?.panel === p { self?.close() }
-        }
+        return p
     }
 
-    func close() {
-        guard let p = panel else { return }
-        panel = nil
+    static func dismiss(_ p: NSPanel) {
         NSAnimationContext.runAnimationGroup({ c in c.duration = 0.18; p.animator().alphaValue = 0 },
-                                             completionHandler: { p.orderOut(nil); p.close() })
+                                             completionHandler: { MainActor.assumeIsolated { p.orderOut(nil); p.close() } })
     }
 
-    @objc private func quitTapped() { close(); onQuit?() }
-    @objc private func keepTapped() { close() }
-    @objc private func neverTapped() { close(); onNeverAgain?() }
-
-    private static func content(_ s: LoadWatch.Sample, width: CGFloat, target: BusyNotice) -> NSView {
-        // Header: a snowflake in a tinted circle, the title and what's busy.
-        let icon = NSImageView(image: NSImage(systemSymbolName: "snowflake", accessibilityDescription: nil) ?? NSImage())
+    /// The notices' header: a symbol in a tinted circle, a bold title and a grey line.
+    static func header(symbol: String, title: String, subtitle: String) -> NSView {
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(pointSize: 15, weight: .semibold)
         icon.contentTintColor = .white
         let badge = NSView()
@@ -170,19 +168,35 @@ final class BusyNotice: NSObject {
         badge.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([badge.widthAnchor.constraint(equalToConstant: 34), badge.heightAnchor.constraint(equalToConstant: 34),
                                      icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor), icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor)])
-        let title = NSTextField(labelWithString: "Your Mac is working hard")
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-        let gpu = s.systemGPU.map { String(format: " · GPU %.0f%%", $0) } ?? ""
-        let busy = NSTextField(labelWithString: String(format: "CPU %.0f%%%@ for the last 10 seconds", s.systemCPU, gpu))
-        busy.font = .systemFont(ofSize: 12)
-        busy.textColor = .secondaryLabelColor
-        let headText = NSStackView(views: [title, busy])
-        headText.orientation = .vertical
-        headText.alignment = .leading
-        headText.spacing = 2
-        let head = NSStackView(views: [badge, headText])
+        let t = NSTextField(labelWithString: title)
+        t.font = .systemFont(ofSize: 13, weight: .semibold)
+        let sub = NSTextField(wrappingLabelWithString: subtitle)
+        sub.font = .systemFont(ofSize: 12)
+        sub.textColor = .secondaryLabelColor
+        let text = NSStackView(views: [t, sub])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+        let head = NSStackView(views: [badge, text])
         head.spacing = 10
         head.alignment = .centerY
+        return head
+    }
+
+    func close() {
+        guard let p = panel else { return }
+        panel = nil
+        Self.dismiss(p)
+    }
+
+    @objc private func quitTapped() { close(); onQuit?() }
+    @objc private func keepTapped() { close() }
+    @objc private func neverTapped() { close(); onNeverAgain?() }
+
+    private static func content(_ s: LoadWatch.Sample, width: CGFloat, target: BusyNotice) -> NSView {
+        let gpu = s.systemGPU.map { String(format: " · GPU %.0f%%", $0) } ?? ""
+        let head = header(symbol: "snowflake", title: "Your Mac is working hard",
+                          subtitle: String(format: "CPU %.0f%%%@ for the last 10 seconds", s.systemCPU, gpu))
 
         // What Snowdrift uses: three tiles.
         let caption = NSTextField(labelWithString: "Snowdrift itself uses")
@@ -238,7 +252,7 @@ final class BusyNotice: NSObject {
         return all
     }
 
-    private static func roundedMask(radius: CGFloat) -> NSImage {
+    static func roundedMask(radius: CGFloat) -> NSImage {
         let d = radius * 2 + 1
         let img = NSImage(size: CGSize(width: d, height: d), flipped: false) { r in
             NSColor.black.setFill(); NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill(); return true
@@ -249,7 +263,7 @@ final class BusyNotice: NSObject {
     }
 
     /// Tests: the panel's layout as a PNG (the frosted material shows as plain there).
-    private static func save(_ view: NSView, to path: String) {
+    static func save(_ view: NSView, to path: String) {
         view.layoutSubtreeIfNeeded()
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)

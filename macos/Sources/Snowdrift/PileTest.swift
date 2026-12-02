@@ -8,9 +8,9 @@ import Metal
 func pileTest(path: String, gpu: GPU) {
     let ground = Surface(key: .ground(0), x: 0, y: 300, width: 400, height: 0, depth: 0.95, dropsAtEdges: false, maxHeight: Physics.groundMax)
     let win = Surface(key: .window(1), x: 30, y: 120, width: 220, height: 160, depth: 0.5, dropsAtEdges: true,
-                      maxHeight: Physics.windowMax, radius: Physics.cornerRadius)
+                      maxHeight: Physics.windowMax, radius: Physics.windowCornerRadius, continuous: true)
     let pushed = Surface(key: .window(2), x: 270, y: 200, width: 110, height: 80, depth: 0.4, dropsAtEdges: true,
-                         maxHeight: Physics.windowMax, radius: Physics.cornerRadius)
+                         maxHeight: Physics.windowMax, radius: Physics.windowCornerRadius, continuous: true)
     var gen = SystemRandomNumberGenerator()
     func grow(_ s: Surface, fill: Float) -> Pile {
         let p = Pile(columns: Int(Float(s.width) / Physics.colW))
@@ -38,8 +38,7 @@ func pileTest(path: String, gpu: GPU) {
         for y in Int(s.y)..<min(H, Int(s.y + s.height)) {
             for x in Int(s.x)..<Int(s.x + s.width) where px[(y * W + x) * 4 + 3] == 255 {
                 let i = (y * W + x) * 4
-                let r = Float(s.radius), lx = Float(x) - Float(s.x) + 0.5, d = min(lx, Float(s.width) - lx)
-                if d < r, Float(y) - Float(s.y) < r - (r * r - (r - d) * (r - d)).squareRoot() { continue }
+                if Float(y) + 0.5 - Float(s.y) < s.drop(Float(x) - Float(s.x) + 0.5) { continue }   // the window's own corner (pixel centres)
                 if px[i] == 92 && px[i + 1] == 59 && px[i + 2] == 41 { px[i] = shade; px[i + 1] = shade; px[i + 2] = shade }
             }
         }

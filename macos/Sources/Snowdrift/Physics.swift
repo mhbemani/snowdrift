@@ -1,3 +1,4 @@
+import Foundation
 /// Every tunable of the snow, in one place. Distances in points (pt), times in seconds, y down.
 enum Physics {
     // Grid and limits
@@ -45,7 +46,11 @@ enum Physics {
     static let hillSteepness: Float = 0.8     // its steepest part rises this much per column (~22°): a gentle mound
     static let packedSettle: Float = 0.995    // per 20 Hz tick: packed snow loosens over ~10 s
 
-    // ponytail: one corner radius for every window. macOS 26 uses ~16 pt (plain) to ~26 pt (toolbar);
-    // the real radius isn't exposed without reading pixels.
-    static let cornerRadius: Float = 20
+    // Corners. Windows on macOS 26+ use Apple's continuous ("squircle") corner, measured on macOS 27 from a
+    // screenshot (plain and toolbar windows alike): it bends like a 16 pt circle but eases in until 24 pt.
+    // Earlier macOS: 10 pt (Apple's published value; not measured here). Points, so the same on any display.
+    static let windowCornerRadius: Float = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 16 : 10
+    /// The continuous corner's drop at distance d from a window's side, as a share of the radius, sampled
+    /// at d = (i + 0.5)/16 radii (one measured pixel row each, for the 16 pt corner); 0 beyond 1.5 radii.
+    static let continuousCorner: [Float] = [0.9988, 0.6312, 0.4950, 0.4050, 0.3325, 0.2719, 0.2175, 0.1713, 0.1363, 0.1094, 0.0850, 0.0625, 0.0563, 0.0462, 0.0369, 0.0294, 0.0219, 0.0175, 0.0138, 0.0106, 0.0081, 0.0056, 0.0031, 0.0013, 0.0000]
 }

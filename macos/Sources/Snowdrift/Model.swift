@@ -18,11 +18,17 @@ struct Surface {
     var dropsAtEdges: Bool                       // ground is held by the screen edges
     var maxHeight: Float
     var radius: Float = 0                        // rounded top corners: the edge curves down
+    var continuous = false                       // Apple's continuous corner (windows) instead of a circle (the Dock)
     var vx: Float = 0, vy: Float = 0             // window velocity (pt/s, smoothed by the tracker)
 
     /// How far the top edge has curved down at local x (0 in the flat middle).
     func drop(_ x: Float) -> Float {
         let d = min(x, Float(width) - x)
+        if continuous, radius > 0 {                  // the measured profile, scaled by the radius
+            let t = max(0, d / radius * 16 - 0.5), i = Int(t), table = Physics.continuousCorner
+            guard i < table.count - 1 else { return 0 }
+            return radius * (table[i] + (table[i + 1] - table[i]) * (t - Float(i)))
+        }
         guard d < radius else { return 0 }
         let e = radius - max(0, d)
         return radius - (radius * radius - e * e).squareRoot()
