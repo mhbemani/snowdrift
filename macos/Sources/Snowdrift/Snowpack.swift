@@ -34,6 +34,10 @@ final class Snowpack {
     private var lastFrame: CFTimeInterval = 0
     private var simTime: Double = 0
     private var lastSurfaces: [SurfaceKey: Surface] = [:]
+    /// Snow of windows that left the screen but still exist (on another Space, minimized, app hidden):
+    /// kept as it was and put back when the window returns. Dropped once the window is closed.
+    private var parked: [CGWindowID: Pile] = [:]
+    private var lastParkCheck: CFTimeInterval = 0
     private var mapsDirty = true
     private var lastMouse: SIMD2<Float>?
     private var mouseWasDown = false
@@ -91,6 +95,7 @@ final class Snowpack {
     /// Menu: Clear All Snow.
     func clearAll() {
         for p in piles.values { p.clear() }
+        parked.removeAll()
         clumps.removeAll()
         mapsDirty = true
     }
@@ -112,6 +117,7 @@ final class Snowpack {
         let (windows, sampled) = tracker.snapshot()
         buildSurfaces(windows: windows, sampled: sampled, now: now)
         syncPiles()
+        pruneParked(now)
         moveWindowSnow(fdt)
         plow(fdt)
         simTime += min(dt, 0.25)
@@ -190,20 +196,46 @@ final class Snowpack {
                                 width: Float(before - p.h.count) * Physics.colW, y: Float(s.y), heights: [])
                 }
                 if before != p.h.count { mapsDirty = true }
+            } else if case .window(let id) = s.key, let p = parked.removeValue(forKey: id) {
+                p.contact = true; p.slabReady = false; p.sideReady = false; p.lift = 0   // fresh motion state
+                _ = p.resize(to: cols)                           // back from another Space: its snow returns
+                piles[s.key] = p
+                log("window \(s.key) is back: \(Int(p.mass)) pt² of snow put back")
+                mapsDirty = true
             } else {
                 piles[s.key] = Pile(columns: cols)
             }
             lastSurfaces[s.key] = s
         }
-        // Window closed, minimized or moved to another Space: its snow falls.
-        for key in piles.keys where !seen.contains(key) {
-            guard case .window = key else { continue }              // Dock hidden in full screen keeps its snow
-            if let p = piles[key], let s = lastSurfaces[key] {
-                log("window \(key) no longer a surface: \(Int(p.mass)) pt² of snow falls")
+        // A window left the screen. Still there (another Space, minimized, app hidden): its snow is kept
+        // for when it returns. Closed: its snow falls. One window-list query covers all that left.
+        let gone = piles.keys.filter { if case .window = $0 { return !seen.contains($0) } else { return false } }
+        let existing = gone.isEmpty ? [] : Self.existingWindows()
+        for key in gone {
+            guard case .window(let id) = key else { continue }      // Dock hidden in full screen keeps its snow
+            if existing.contains(id), let p = piles[key] {
+                parked[id] = p
+                log("window \(key) left the screen but still exists: \(Int(p.mass)) pt² of snow kept for its return")
+            } else if let p = piles[key], let s = lastSurfaces[key] {
+                log("window \(key) closed: \(Int(p.mass)) pt² of snow falls")
                 spawnClumps(mass: p.mass, x0: Float(s.x), width: Float(p.h.count) * Physics.colW, y: Float(s.y) - p.lift, heights: p.h)
             }
             piles[key] = nil; lastSurfaces[key] = nil; mapsDirty = true
         }
+    }
+
+    /// Every window that exists, on any Space (IDs only).
+    private static func existingWindows() -> Set<CGWindowID> {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber).map { CGWindowID($0.uint32Value) } })
+    }
+
+    /// Every 10 s: drop kept snow whose window has been closed meanwhile.
+    private func pruneParked(_ now: CFTimeInterval) {
+        guard !parked.isEmpty, now - lastParkCheck > 10 else { return }
+        lastParkCheck = now
+        let existing = Self.existingWindows()
+        parked = parked.filter { existing.contains($0.key) }
     }
 
     // MARK: Window motion
@@ -219,6 +251,7 @@ final class Snowpack {
             }
             if wasLifted || p.lift > 0 { mapsDirty = true }
             if p.contact { p.slideOffset += p.stepSideways(vx: s.vx, dt: dt) }
+            _ = p.stepWobble(dt: dt)
             if p.applySlide() {
                 log("window \(s.key) snow slid (snow speed \(Int(p.us)), window \(Int(s.vx)) pt/s)")
                 mapsDirty = true
@@ -271,9 +304,29 @@ final class Snowpack {
             let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
             if s.height > 0 && m.x >= sx && m.x < sx + w && m.y >= sy && m.y < sy + Float(s.height) { return }
             guard m.x + r >= sx, m.x - r < sx + w, let p = piles[s.key] else { continue }
-            guard m.y - r <= sy - p.lift,                            // the circle reaches above the base
-                  let result = p.plow(on: s, fromX: prev.x, fromY: prev.y, toX: m.x, toY: m.y) else { continue }
+            guard m.y - r <= sy - p.lift else { continue }            // the circle reaches above the base
+            let before = debugLog ? p.h : []
+            guard let result = p.plow(on: s, fromX: prev.x, fromY: prev.y, toX: m.x, toY: m.y) else { continue }
+            if debugLog {                                           // --log: which way the push moved the snow
+                func centre(_ h: [Float]) -> Float { h.indices.reduce(0) { $0 + Float($1) * h[$1] } / max(0.001, h.reduce(0, +)) }
+                let changed = p.h.indices.filter { abs(p.h[$0] - before[$0]) > 0.001 }
+                let x0 = Float(s.x)
+                log(String(format: "push %@: pointer (%.0f,%.0f)→(%.0f,%.0f), snow top %.0f; changed x %.0f…%.0f; snow's centre moved %+.1f pt",
+                           "\(s.key)", prev.x, prev.y, m.x, m.y, sy - p.lift - (p.h.max() ?? 0),
+                           x0 + Float(changed.first ?? 0) * Physics.colW, x0 + Float(changed.last ?? 0) * Physics.colW,
+                           (centre(p.h) - centre(before)) * Physics.colW))
+            }
             mapsDirty = true
+            // A fast push throws powder up ahead of the pointer (a slow one just piles it). Drawing
+            // only: the puffs carry no snow, so the push still keeps every bit of it.
+            let speed = abs(m.x - prev.x) / max(dt, 0.001), dir: Float = m.x > prev.x ? 1 : -1
+            if speed > 120, let top = snowTop(s.key, x: m.x + dir * r * 0.8) {
+                for _ in 0..<min(3, Int(speed / 250) + 1) {
+                    addClump(x: m.x + dir * r * 0.8 + Float.random(in: -3...3), y: top - 2,
+                             vx: dir * speed * 0.35 + Float.random(in: -40...40), vy: -Float.random(in: 60...140) - speed * 0.15,
+                             mass: 0, gk: Float.random(in: 0.8...1.2))
+                }
+            }
             if result.spill > 0 {                                   // pushed off an end: lumps keep some swing
                 let vx = max(-300, min(300, (m.x - prev.x) / max(dt, 0.001) * 0.6))
                 let lumps = min(6, max(1, Int(result.spill / (2 * Physics.clumpMass))))
@@ -338,7 +391,7 @@ final class Snowpack {
 
     private func addClump(x: Float, y: Float, vx: Float = 0, vy: Float = 0, mass: Float, gk: Float = 1) {
         guard clumps.count < Physics.maxClumps, x.isFinite, y.isFinite else { return }
-        clumps.append(Clump(x: x, y: y, vx: vx, vy: vy, mass: mass, size: min(8, max(2.5, sqrt(mass) * 0.9)), gk: gk,
+        clumps.append(Clump(x: x, y: y, vx: vx, vy: vy, mass: mass, size: mass == 0 ? 1.6 : min(8, max(2.5, sqrt(mass) * 0.9)), gk: gk,   // mass 0: powder
                             reach: Float.random(in: Physics.lumpReachCm) * pointsPerCm))
     }
 
@@ -384,6 +437,11 @@ final class Snowpack {
             addClump(x: x + Float.random(in: -6...6), y: y, vx: Float.random(in: -90...90) * speed, vy: Float.random(in: -260 ... -140) * speed,
                      mass: mass / Float(n), gk: Float.random(in: 0.8...1.2))
         }
+    }
+
+    /// One lump of snow (the candy cane's sprinkle): falls, lands and piles up like any lump.
+    func sprinkle(x: Float, y: Float, vx: Float, vy: Float, mass: Float) {
+        addClump(x: x, y: y, vx: vx, vy: vy, mass: mass, gk: Float.random(in: 0.8...1.2))
     }
 
     /// The pointer where the mouse plow last saw it (global points), for the snowman's push.

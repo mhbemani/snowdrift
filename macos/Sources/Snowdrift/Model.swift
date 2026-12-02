@@ -63,6 +63,10 @@ final class Pile {
     var wvx: Float = 0                           // the window's sideways speed, smoothed
     var sliding = false                          // static friction broke; kinetic friction slows it
     var sideReady = false
+    // Wobble (see stepWobble), drawing only:
+    var lean: Float = 0, leanV: Float = 0        // the top's sideways sway, pt
+    var squash: Float = 0, squashV: Float = 0    // height × (1 + squash)
+    private var lastWvx: Float = 0
     /// Compaction per column, 0…1, from the mouse plow. Empty until the pile is first pushed
     /// (most piles never are), and emptied again once it has settled.
     var packed: [Float] = []
@@ -149,6 +153,7 @@ final class Pile {
         slabV = min(slabV + Physics.slabGravity * dt, 2000)
         slabY += slabV * dt
         if slabY >= yw {                                            // landed back on the window
+            squashV -= min(slabV - vw, 800) * Physics.squashGain    // squashes on landing, then bounces
             contact = true; ghostY = yw; ghostV = vw; lift = 0
             return 0
         }
@@ -179,6 +184,21 @@ final class Pile {
         }
         us -= rel > 0 ? brake : -brake
         return (us - wvx) * dt
+    }
+
+    /// The wobble, one step: the top leans back when the window speeds up and sloshes forward when it
+    /// slows down (a spring driven by the change of the smoothed window speed), and a landing squash
+    /// bounces back. Drawing only. Returns true while it's still moving.
+    func stepWobble(dt: Float) -> Bool {
+        leanV -= (wvx - lastWvx) * Physics.leanGain * Physics.leanStiffness.squareRoot()
+        lastWvx = wvx
+        leanV += (-Physics.leanStiffness * lean - Physics.leanDamping * leanV) * dt
+        lean = max(-Physics.leanMax, min(Physics.leanMax, lean + leanV * dt))
+        squashV += (-Physics.squashStiffness * squash - Physics.squashDamping * squashV) * dt
+        squash = max(-0.35, min(0.3, squash + squashV * dt))
+        let moving = abs(lean) > 0.02 || abs(leanV) > 0.2 || abs(squash) > 0.003 || abs(squashV) > 0.03
+        if !moving { lean = 0; leanV = 0; squash = 0; squashV = 0 }
+        return moving
     }
 
     /// Apply the slide in whole columns; snow pushed past an end goes to `edgeLoss`.
@@ -241,10 +261,16 @@ final class Pile {
         let maxPeak = min(Physics.hillHeight * s.maxHeight, fits)
         let full = Self.bell(peak: maxPeak).volume
 
-        // 1. Take back the hill in front of the circle (if it's the one being pushed), exactly as laid.
+        // 1. Take back the hill in front of the circle (if it's the one being pushed and the circle
+        //    still reaches into it: a pointer that rose above the snow leaves the hill where it is).
         let lead = col(toX + Float(dir) * r) + dir                  // first column ahead of the circle
+        let base0 = Float(s.y) - lift
+        let touches = (col(toX - r)...col(toX + r)).contains { c in       // the circle's own columns
+            let dx = sx + (Float(c) + 0.5) * Physics.colW - toX
+            return abs(dx) <= r && toY + (r * r - dx * dx).squareRoot() > base0 + s.drop(column: c) - h[c]
+        }
         var carried: Float = 0
-        if let old = hill {
+        if touches, let old = hill {
             let near = dir > 0 ? (old.lowerBound <= lead + 2 && old.upperBound >= lead - 2 * Int(r / Physics.colW))
                                : (old.upperBound >= lead - 2 && old.lowerBound <= lead + 2 * Int(r / Physics.colW))
             if near {

@@ -95,28 +95,56 @@ vertex OOut occVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 }
 fragment float4 occFragment() { return float4(0); }      // color writes are masked off
 
-// Piles: one quad per column, its top sloped to the next column's height (smooth surface).
+// Piles: one quad per column. The top is the heights smoothed over 7 columns (binomial weights), so
+// single-column spikes read as soft mounds; the physics keeps the raw heights. The quad reaches 2 pt
+// above the top so the edge can fade over one pixel, and the fragment shades the snow: a faint cool
+// line on the very edge (so it reads on white windows), a bright rim, light from the upper left on
+// the slopes, bluer deeper down, and a soft contact shadow at the base. Premultiplied output.
 // origin = this chunk's left x and the surface's top y; startX = chunk start within the surface
-struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; };
-struct POut { float4 pos [[position]]; float v; };
+struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; float lean; float squash; };
+struct POut { float4 pos [[position]]; float up; float top; float slope; };
+static float smoothH(constant float *h, int i, uint count) {
+    const float w[7] = {1, 6, 15, 20, 15, 6, 1};
+    float s = 0;
+    for (int k = 0; k < 7; k++) s += w[k] * h[clamp(i + k - 3, 0, int(count) - 1)];
+    return s / 64.0;
+}
+static float cornerBase(constant PileParams &p, float lx) {
+    float d = min(lx, p.width - lx), base = 0.0;
+    if (d < p.radius) { float e = p.radius - max(d, 0.0); base = p.radius - sqrt(p.radius * p.radius - e * e); }
+    return base;
+}
 vertex POut pileVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                        constant float *h [[buffer(0)]], constant Uniforms &u [[buffer(1)]],
                        constant PileParams &p [[buffer(2)]]) {
     uint right = vid & 1, top = vid >> 1;
-    float hx = h[min(iid + right, p.count - 1)];
+    int c = int(iid + right);
+    float hs = smoothH(h, c, p.count) * (1.0 + p.squash);
     // Rounded window corners: the base follows the curve (same formula as Surface.drop on the CPU).
-    float lx = p.startX + float(iid + right) * p.colW;
-    float d = min(lx, p.width - lx), base = 0.0;
-    if (d < p.radius) { float e = p.radius - max(d, 0.0); base = p.radius - sqrt(p.radius * p.radius - e * e); }
-    float2 pos = float2(p.origin.x + float(iid + right) * p.colW, p.origin.y + base - float(top) * hx);
+    float base = cornerBase(p, p.startX + float(c) * p.colW);
+    float up = top == 1 ? hs + 2.0 : 0.0;
+    // The wobble leans the snow's top sideways, more the deeper the snow (its base stays put).
+    float2 pos = float2(p.origin.x + float(c) * p.colW + p.lean * min(up, 10.0) / 10.0, p.origin.y + base - up);
     POut o;
     o.pos = toNDC(pos, u.viewSize);
     o.pos.z = p.depth;
-    o.v = float(top);
+    o.up = up;
+    o.top = hs;
+    o.slope = (smoothH(h, c + 1, p.count) - smoothH(h, c - 1, p.count)) * (1.0 + p.squash) / (2.0 * p.colW);   // smooth across columns
     return o;
 }
 fragment float4 pileFragment(POut in [[stage_in]]) {
-    return float4(mix(float3(0.784, 0.827, 0.902), float3(0.984, 0.988, 1.0), in.v), 1.0);
+    float d = in.top - in.up;                                   // depth below the snow's surface, pt
+    float alpha = saturate(d / max(fwidth(d), 0.35) + 0.5);     // one-pixel soft edge
+    if (alpha <= 0.0) discard_fragment();
+    float3 deep = float3(0.80, 0.85, 0.93), white = float3(0.995, 0.997, 1.0);
+    float3 col = mix(white, deep, saturate((d - 1.5) / 7.0));   // bluer deeper down
+    float3 n = normalize(float3(-in.slope, 1.0, 0.0));         // x, up
+    float light = dot(n, normalize(float3(-0.6, 1.0, 0.0)));   // from the upper left
+    col *= 0.93 + 0.07 * light;
+    col = mix(col, float3(0.86, 0.90, 0.96), saturate(1.0 - d) * 0.8);       // faint cool line on the edge
+    col = mix(col, float3(0.70, 0.76, 0.86), saturate(1.0 - in.up / 1.6) * 0.6 * saturate(in.top / 2.0));   // contact shadow
+    return float4(col * alpha, alpha);
 }
 
 // --debug: outlines. Top edge (the snow surface) in cyan, the rest in red.

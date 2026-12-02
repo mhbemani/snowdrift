@@ -7,8 +7,9 @@ import AppKit
 
 let pxPerUnit: CGFloat = 1.2
 let names = ["sleigh", "reindeer-0", "reindeer-1", "reindeer-2", "parachute", "sparkle",
-             "sleigh-wave-0", "sleigh-wave-1", "snow-bottom", "snow-mid-0", "snow-mid-1", "snow-head",
-             "splat-0", "splat-1", "smear", "snowball", "snow-throw-0", "snow-throw-1", "star", "streak"]
+             "snow-bottom", "snow-mid-0", "snow-mid-1", "snow-head",
+             "splat-0", "splat-1", "smear", "snowball", "snow-throw-0", "snow-throw-1", "star", "streak",
+             "candy-cane", "tap-burst", "glitter-0", "glitter-1", "glitter-2", "glitter-3"]
     + (0..<4).flatMap { s in (0..<6).map { "gift-\(s)-\($0)" } }      // shape × wrapping
     + ["caption"]                     // "Make a wish", drawn here (Windows has no rounded font to draw it with)
 let pad = 2, atlasW = 1024

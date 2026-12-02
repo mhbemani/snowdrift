@@ -64,6 +64,18 @@ final class Controller: NSObject {
         set { defaults.set(newValue, forKey: "hideFromSharing") }
     }
 
+    /// Tell the user when the Mac has been busy for 10 s and what Snowdrift uses (on by default).
+    private var warnWhenBusy: Bool {
+        get { defaults.object(forKey: "warnWhenBusy") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "warnWhenBusy") }
+    }
+    private lazy var load = LoadWatch(meter: gpu.meter)
+    private let busyNotice = BusyNotice()
+    private var busyStreak = 0
+    private var busyQuietUntil: CFTimeInterval = 0
+    /// CPU or GPU % that counts as busy (`--busy-at P` lowers it to see the notice in tests).
+    var busyThreshold: Double = 85
+
     init(gpu: GPU, dock: DockInfo, snowpack: Snowpack, tracker: WindowTracker, fps: Int,
          screens: @escaping () -> [ScreenInfo]) throws {
         self.gpu = gpu; self.dock = dock; self.snowpack = snowpack; self.tracker = tracker
@@ -82,6 +94,27 @@ final class Controller: NSObject {
         try buildOverlays()
         buildMenu()
         observeSystem()
+        busyNotice.onQuit = { NSApp.terminate(nil) }
+        busyNotice.onNeverAgain = { [weak self] in self?.warnWhenBusy = false; self?.buildMenu() }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkLoad() } }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Every 2 s. Five busy readings in a row (10 s): the notice, then quiet for 30 minutes. Nothing
+    /// while the snow is paused (Snowdrift then uses nothing to free).
+    private func checkLoad() {
+        guard let s = load.sample() else { return }
+        if snowpack.debugLog {
+            print(String(format: "load: CPU %.0f%%, GPU %@; Snowdrift %.2f%% of a core, GPU %.2f%%, %.0f MB",
+                         s.systemCPU, s.systemGPU.map { String(format: "%.0f%%", $0) } ?? "?", s.ownCPU, s.ownGPU, s.ownMB))
+        }
+        let busy = s.systemCPU >= busyThreshold || (s.systemGPU ?? 0) >= busyThreshold
+        busyStreak = busy && pauseReasons.isEmpty && warnWhenBusy ? busyStreak + 1 : 0
+        let now = CACurrentMediaTime()
+        guard busyStreak >= 5, now >= busyQuietUntil, !busyNotice.isShown else { return }
+        busyStreak = 0
+        busyQuietUntil = now + 30 * 60
+        busyNotice.show(s)
     }
 
     // MARK: Overlays (one per display)
@@ -139,7 +172,9 @@ final class Controller: NSObject {
     // MARK: Santa's visit
 
     private func visitFrame(_ now: CFTimeInterval) {
+        visit.mouseDown = NSEvent.pressedMouseButtons & 1 != 0
         visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
+        CursorHider.set(hidden: visit.caneActive)                    // the candy cane stands in for the pointer
         let blizzard = visit.blizzard
         for o in overlays where o.renderer.blizzard != blizzard { o.renderer.blizzard = blizzard }
         snowpack.growthBoost = 1 + 49 * blizzard                      // piles grow 50x as fast at its height
@@ -183,7 +218,11 @@ final class Controller: NSObject {
             if pauseReasons.contains(.off) { o.panel.orderOut(nil) } else { o.panel.orderFrontRegardless() }
         }
         tracker.setRunning(!paused)
-        if paused { visitView.update(screens: snowpack.screens, hidden: true) }
+        if paused {                                                  // no frames: give the real pointer back
+            visit.endCane()
+            CursorHider.set(hidden: false)
+            visitView.update(screens: snowpack.screens, hidden: true)
+        }
     }
 
     private func observeSystem() {
@@ -265,6 +304,9 @@ final class Controller: NSObject {
         }
         opened.submenu = found
         menu.addItem(opened)
+        let warn = item("Warn When Mac Is Busy", #selector(toggleWarn(_:)))
+        warn.state = warnWhenBusy ? .on : .off
+        menu.addItem(warn)
         let hide = item("Hide from Screen Sharing", #selector(toggleHide(_:)))
         hide.state = hideFromSharing ? .on : .off
         menu.addItem(hide)
@@ -276,6 +318,7 @@ final class Controller: NSObject {
         }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Snowdrift", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.delegate = self
         statusItem.menu = menu
     }
 
@@ -340,10 +383,24 @@ final class Controller: NSObject {
         buildMenu()
     }
 
+    @objc private func toggleWarn(_ sender: NSMenuItem) {
+        warnWhenBusy.toggle()
+        buildMenu()
+    }
+
     @objc private func toggleHide(_ sender: NSMenuItem) {
         hideFromSharing.toggle()
         visitView.hideFromSharing = hideFromSharing
         for o in overlays { o.panel.sharingType = hideFromSharing ? .none : .readOnly }
         buildMenu()
+    }
+}
+
+/// The menu runs its own event loop (no frames meanwhile): the candy cane ends and the real pointer
+/// comes back while it's open.
+extension Controller: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        visit.endCane()
+        CursorHider.set(hidden: false)
     }
 }

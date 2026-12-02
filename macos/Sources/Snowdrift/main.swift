@@ -10,9 +10,11 @@
 //   --santa-every S  a visit every S seconds, for testing (only one sleigh flies at a time)
 //   --surprise-cycle  each opened gift brings the next surprise in turn (tests; normally a weighted roll)
 //   --auto-open S     landed gifts open themselves after S seconds (tests)
-//   --surprise NAME   every gift brings this surprise: snowman, blizzard or encore (tests)
+//   --surprise NAME   every gift brings this surprise: snowman, blizzard, snowball, wish or cane (tests)
 //   --snapshots D save the visit's layers as PNGs in folder D every 1.5 s (for tests)
+//   --busy-at P   count CPU or GPU at P% as busy (default 85), to see the busy notice in tests
 //   --selftest    check the physics invariants and exit
+//   --pile-test F draw sample piles off-screen with the real shaders, save them 4× magnified as PNG F
 //
 // Files: main (startup) · Controller (menu, settings, pause, displays) · Snowpack (snow on surfaces)
 // · Model (surfaces, piles, per-pile physics) · Physics (tunables) · WindowTracker · Dock
@@ -29,6 +31,7 @@ struct Options {
     var autoOpen: Double?
     var surprise: String?
     var snapshots: String?
+    var busyAt: Double?
     var fps = 60
     var leadFrames = 1.0
     var snowRate: Float = 1
@@ -46,6 +49,7 @@ struct Options {
         autoOpen = value("--auto-open").map { min(600, max(0, $0)) }
         if let i = args.firstIndex(of: "--surprise"), i + 1 < args.count { surprise = args[i + 1] }
         if let i = args.firstIndex(of: "--snapshots"), i + 1 < args.count { snapshots = args[i + 1] }
+        busyAt = value("--busy-at").map { min(100, max(0, $0)) }
         fps = Int(min(120, max(1, value("--fps") ?? 60)))
         leadFrames = min(5, max(0, value("--lead") ?? 1))
         snowRate = Float(min(100, max(0, value("--snowrate") ?? 1)))
@@ -81,6 +85,13 @@ let snowpack = Snowpack(tracker: tracker, dock: dock, screens: currentScreens(),
                         lead: options.leadFrames / Double(options.fps), rateScale: options.snowRate,
                         pointsPerCm: pointsPerCentimetre())
 snowpack.debugLog = options.log
+CursorHider.log = options.log
+
+if let i = CommandLine.arguments.firstIndex(of: "--pile-test"), i + 1 < CommandLine.arguments.count {
+    guard let device = MTLCreateSystemDefaultDevice(), let gpu = try? GPU(device: device, debug: false) else { fatalError("no Metal GPU") }
+    pileTest(path: CommandLine.arguments[i + 1], gpu: gpu)
+    exit(0)
+}
 
 if options.selfTest {
     let failures = selfTest(snowpack)
@@ -100,6 +111,7 @@ do {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
 }
 
+if let p = options.busyAt { controller.busyThreshold = p }
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }
 controller.testSurprises(cycle: options.surpriseCycle, autoOpen: options.autoOpen, only: options.surprise)

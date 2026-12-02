@@ -4,7 +4,7 @@ Snow that falls over your whole desktop (macOS and Windows), piles up on your wi
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
-> 1.1 (with Santa) is out for macOS and Windows 11: download from [Releases](../../releases).
+> macOS 1.2 and Windows 1.1 are out: download from [Releases](../../releases).
 
 ## Status
 
@@ -18,7 +18,8 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M5 | Menu bar settings, multiple monitors, pause rules | ✅ |
 | M6 | Packaged .app, launch at login, signed release | ✅ |
 | M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS 1.1 · Windows 1.1 |
-| M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, Santa's encore; a collection in the menu | ✅ macOS 1.1 · Windows 1.1 |
+| M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, magical candy cane (Santa's encore until 1.1, still on Windows 1.1); a collection in the menu | ✅ macOS 1.2 · Windows 1.1 |
+| M9 | Softer snow (smoothed, shaded piles; window snow that leans, sloshes and bounces; powder on fast pushes), snow kept across Spaces, a notice when the Mac is busy | ✅ macOS 1.2 · Windows next |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
@@ -47,7 +48,7 @@ Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depen
 
 ### macOS
 
-1. Download `Snowdrift-1.1.1.zip` from [Releases](../../releases) and unzip it.
+1. Download `Snowdrift-1.2.0.zip` from [Releases](../../releases) and unzip it.
 2. Move **Snowdrift.app** to your Applications folder.
 3. Open it. The first time, macOS says it can't check the app (it's signed by me, not notarized by Apple):
    open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. You only do this once.
@@ -66,7 +67,7 @@ Windows 11 (Windows 10 should work), x64, any DirectX 11.1 graphics. Settings ar
 ## Build
 
 ```bash
-macos/scripts/build-app.sh 1.1.1      # → macos/dist/Snowdrift.app and Snowdrift-1.1.1.zip (universal, ad-hoc signed)
+macos/scripts/build-app.sh 1.2.0      # → macos/dist/Snowdrift.app and Snowdrift-1.2.0.zip (universal, ad-hoc signed)
 ```
 
 With a paid Apple developer account, set `SIGN_ID="Developer ID Application: …"` before running it (then notarize the zip with `notarytool`).
@@ -89,12 +90,14 @@ cd macos && swift run -c release Snowdrift
 | `--log` | print why snow leaves a window (tracking, slab breaking, sliding) |
 | `--santa S` | send Santa S seconds after start |
 | `--santa-every S` | a visit every S seconds, for testing |
-| `--surprise NAME` / `--surprise-cycle` | every gift brings that surprise (snowman, blizzard, snowball, wish, encore) / each in turn, for testing |
+| `--surprise NAME` / `--surprise-cycle` | every gift brings that surprise (snowman, blizzard, snowball, wish, cane) / each in turn, for testing |
 | `--auto-open S` | landed gifts open themselves after S seconds (and snowmen get pushed over 3 s later), for testing |
 | `--snapshots D` | save what the Santa visit draws (windows as plain boxes) as PNGs in folder D every 0.2 s |
+| `--busy-at P` | count CPU or GPU at P% as busy (default 85), to see the busy notice |
+| `--pile-test F` | draw sample piles off-screen with the real shaders and save them 4× magnified as PNG `F` |
 | `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops, ropes sag, reindeer out of step) and exit |
 
-The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
+The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Warn When Mac Is Busy (on by default: if the CPU or GPU stays at 85% or more for 10 seconds, a small notice at the top of the screen that doesn't take focus shows what Snowdrift itself uses and offers to quit it; then it stays quiet for 30 minutes), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
 
 **Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock (or taskbar) or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
 
@@ -104,7 +107,7 @@ The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy
 | Blizzard | 25% | 37 seconds of heavy, windy snow, five times as thick; piles grow fifty times as fast |
 | Snowball fight | 25% | a snowman on the Dock or taskbar throws one at you: it splats on the glass, clings, slides down and drops into the snow; he stays |
 | Wishing star | 12% | the sky darkens, a star streaks across shedding glitter, and "Make a wish" fades in |
-| Santa's encore | 8% | he comes back for a second pass, waving |
+| Magical candy cane | 8% | for 45 seconds a candy cane is your pointer: it leans as you move, sheds glitter and real snow that piles up, and taps its hook with a burst when you click (the real pointer is hidden meanwhile and comes back on its own even if the app quits) |
 
 ## Code
 

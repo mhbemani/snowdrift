@@ -31,6 +31,14 @@ enum Physics {
     static let kineticFriction: Float = 0.5   // once slipping, the slide slows at this·g
     static let sideSmoothing: Float = 0.08    // s; window speed is smoothed first (sample jitter)
 
+    // How a window's snow wobbles (drawing only: where the snow is and how much doesn't change)
+    static let leanGain: Float = 0.018        // a change of window speed leans the top: 400 pt/s → ~3 pt
+    static let leanStiffness: Float = 150     // the lean's spring (≈ 2 Hz) …
+    static let leanDamping: Float = 9         // … settling in about half a second
+    static let leanMax: Float = 4             // pt the top may lean
+    static let squashGain: Float = 0.007      // a hop landing at v pt/s squashes the snow by this·v …
+    static let squashStiffness: Float = 220, squashDamping: Float = 11   // … then it bounces back
+
     // Mouse plow
     static let plowRadius: Float = 10         // the cursor pushes snow with a circle this big
     static let hillHeight: Float = 0.8        // a pushed hill's peak, at most this × the surface's max snow depth

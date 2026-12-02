@@ -35,6 +35,39 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     _ = diag.plow(on: win, fromX: 110, fromY: 300, toX: 200, toY: 497)      // came in from high above
     if diag.h[0..<30].contains(where: { $0 != 8 }) { fail.append("plow: cut snow where the pointer was above it") }
 
+    // 2b. A pointer that rises out of the snow while still moving sideways leaves the hill behind:
+    //     snow it no longer touches doesn't move.
+    let rise = filled(100, 8)
+    var rx: Float = 130
+    for _ in 0..<8 { _ = rise.plow(on: win, fromX: rx, fromY: 497, toX: rx + 4, toY: 497); rx += 4 }
+    let laid = rise.h
+    _ = rise.plow(on: win, fromX: rx, fromY: 474, toX: rx + 4, toY: 470)      // moving on, above the snow and the hill
+    if rise.h != laid { fail.append("plow: moved snow the pointer no longer touched") }
+    // … and a push to the left keeps carrying its hill while it's in the snow (like one to the right).
+    let leftward = filled(100, 8)
+    var lx: Float = 270
+    for _ in 0..<10 { _ = leftward.plow(on: win, fromX: lx, fromY: 497, toX: lx - 4, toY: 497); lx -= 4 }
+    let leftCentre = leftward.h.indices.reduce(Float(0)) { $0 + Float($1) * leftward.h[$1] } / leftward.h.reduce(0, +)
+    if leftCentre > 49 { fail.append("plow: a push to the left didn't carry its hill (centre col \(leftCentre))") }
+
+    if ProcessInfo.processInfo.environment["PLOWDBG"] != nil {      // probe: push right, then curve up with hand jitter
+        let d = filled(100, 8)
+        var x: Float = 130, y: Float = 497
+        var g = SystemRandomNumberGenerator()
+        for f in 0..<80 {
+            let rise: Float = f < 10 ? 0 : (f < 50 ? min(3, Float(f - 10) * 0.3) : 0)
+            let dx: Float = (f < 10 ? 4 : max(0.8, 4 - Float(f - 10) * 0.25)) + Float.random(in: -1.2...1.2, using: &g)
+            let before = d.h, hb = d.hill
+            _ = d.plow(on: win, fromX: x, fromY: y, toX: x + dx, toY: y - rise)
+            if f % 3 == 0 { _ = d.slump(on: win) }                  // slumping runs at 20 Hz, frames at 60
+            x += dx; y -= rise
+            let changed = d.h.indices.filter { abs(d.h[$0] - before[$0]) > 0.001 }
+            let moved = (d.hill?.lowerBound ?? -1) - (hb?.lowerBound ?? -1)
+            let behind = d.h.indices.filter { $0 < Int((x - 100) / 2) - 5 }.reduce(Float(0)) { $0 + d.h[$1] } * 2
+            print("f\(f) behindMass \(Int(behind)) dx \(String(format: "%+.1f", dx)) circleBottom \(Int(y + 10)) cursorCol \(Int((x - 100) / 2)) changed \(changed.first ?? -1)...\(changed.last ?? -1) hill \(d.hill.map { "\($0)" } ?? "-") hillMoved \(hb == nil || d.hill == nil ? 0 : moved)")
+        }
+    }
+
     // 3. Keep pushing across: the hill never grows past its limit, snow is kept.
     let long = filled(100, 8)
     let longBefore = long.mass
@@ -101,6 +134,29 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     var slid: Float = 0
     for _ in 0..<80 { slid += stop.stepSideways(vx: 0, dt: 1.0 / 60) }
     if slid < 20 || slid > 120 { fail.append("sideways: sudden stop at 500 pt/s slid \(slid) pt") }
+
+    // 5b. Wobble on measured jitter: a window starting to move at ~400 pt/s leans its snow back
+    //     1.5–4 pt (the top trails), the measured jitter of a steady drag then sways it < 0.6 pt, a
+    //     stop sloshes it forward, and it settles and sleeps within 1.5 s.
+    let wob = Pile(columns: 10)
+    for _ in 0..<30 { _ = wob.stepSideways(vx: 0, dt: 1.0 / 60); _ = wob.stepWobble(dt: 1.0 / 60) }
+    var back: Float = 0, sway: Float = 0, forward: Float = 0
+    for k in 0..<120 {
+        _ = wob.stepSideways(vx: jitter[k % jitter.count], dt: 1.0 / 60); _ = wob.stepWobble(dt: 1.0 / 60)
+        back = min(back, wob.lean)
+        if k >= 60 { sway = max(sway, abs(wob.lean)) }
+    }
+    var settled = -1
+    for k in 0..<120 {
+        _ = wob.stepSideways(vx: 0, dt: 1.0 / 60)
+        forward = max(forward, wob.lean)
+        if !wob.stepWobble(dt: 1.0 / 60) && settled < 0 { settled = k }
+    }
+    if ProcessInfo.processInfo.environment["WOBBLE"] != nil { print("wobble: back \(back) sway \(sway) forward \(forward) settled \(settled)") }
+    if back > -1.5 || back < -Physics.leanMax - 0.01 { fail.append("wobble: start leaned \(back) pt (want -1.5…-\(Physics.leanMax))") }
+    if sway > 0.6 { fail.append("wobble: jitter swayed the snow \(sway) pt") }
+    if forward < 1 { fail.append("wobble: a stop didn't slosh the snow forward (\(forward) pt)") }
+    if settled < 0 || settled > 90 { fail.append("wobble: still moving \(settled < 0 ? "after 2 s" : "at \(settled) frames")") }
 
     // 6. Slumping and sliding keep the snow (edges only move it to edgeLoss).
     let s6 = filled(100, 0)

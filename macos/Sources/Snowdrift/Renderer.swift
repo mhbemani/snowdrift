@@ -13,7 +13,7 @@ import MetalKit
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
 private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1 }   // 24 B, matches MSL
 private struct Occ { var r: SIMD4<Float>; var depth: Float; var p0: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
-private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32 }   // 32 B
+private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash: Float }   // 40 B
 
 enum GPUError: Error { case unavailable(String) }
 
@@ -26,6 +26,8 @@ final class GPU {
     let flakePipeline, clumpPipeline, occPipeline, pilePipeline: MTLRenderPipelineState
     let rectPipeline: MTLRenderPipelineState?
     let depthWrite, depthTestOnly, depthOff: MTLDepthStencilState
+    /// GPU time of all of Snowdrift's drawing (for the busy notice).
+    let meter = GPUMeter()
     static let depthFormat = MTLPixelFormat.depth32Float
 
     init(device: MTLDevice, debug: Bool) throws {
@@ -155,6 +157,55 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         return landingRate
     }
 
+    /// One pile's draw calls. setVertexBytes is capped at 4 KB = 1024 floats: long piles go in chunks
+    /// sharing one column.
+    static func encodePile(_ enc: MTLRenderCommandEncoder, _ s: Surface, _ p: Pile, ox: Float, oy: Float) {
+        let n = p.h.count
+        var start = 0
+        while start < n - 1 || (n == 1 && start == 0) {
+            let end = min(start + 1024, n)
+            // The slide's part of a column not applied yet is drawn too, so sliding snow glides instead of
+            // stepping 2 pt at a time; lean and squash are the wobble (stepWobble).
+            var params = PileParams(origin: [Float(s.x) - ox + Float(start) * Physics.colW + p.slideOffset, Float(s.y) - oy - p.lift],
+                                    colW: Physics.colW, depth: s.depth - 0.001, radius: s.radius,
+                                    startX: Float(start) * Physics.colW, width: Float(s.width), count: UInt32(end - start),
+                                    lean: p.lean, squash: p.squash)
+            p.h.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + start * 4, length: (end - start) * 4, index: 0) }
+            enc.setVertexBytes(&params, length: MemoryLayout<PileParams>.stride, index: 2)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: max(1, end - start - 1))
+            if end == n { break }
+            start = end - 1
+        }
+    }
+
+    /// `--pile-test`: piles drawn off-screen with the real pipeline at 1× (as on screen), over a flat
+    /// background, for checking the look. Returns BGRA pixels, `size` points = pixels.
+    static func renderPiles(gpu: GPU, size: CGSize, piles: [(Surface, Pile)], background: MTLClearColor) -> [UInt8]? {
+        let (w, h) = (Int(size.width), Int(size.height))
+        let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        cd.usage = [.renderTarget]; cd.storageMode = .shared
+        let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: GPU.depthFormat, width: w, height: h, mipmapped: false)
+        dd.usage = [.renderTarget]; dd.storageMode = .private
+        guard let color = gpu.device.makeTexture(descriptor: cd), let depth = gpu.device.makeTexture(descriptor: dd),
+              let cmd = gpu.queue.makeCommandBuffer() else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color; pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = background; pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = depth; pass.depthAttachment.loadAction = .clear; pass.depthAttachment.clearDepth = 1
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        var u = Uniforms(viewSize: [Float(w), Float(h)], time: 0, wind: 0, dt: 1.0 / 60)
+        enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setRenderPipelineState(gpu.pilePipeline)
+        enc.setDepthStencilState(gpu.depthTestOnly)
+        for (s, p) in piles { encodePile(enc, s, p, ox: 0, oy: 0) }
+        enc.endEncoding()
+        cmd.commit(); cmd.waitUntilCompleted()
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        color.getBytes(&px, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return px
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange newSize: CGSize) {
         uniforms.viewSize = [Float(view.bounds.width), Float(view.bounds.height)]
     }
@@ -200,20 +251,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         for s in snowpack.surfaces {
             guard s.x < screen.maxX, s.x + s.width > screen.minX, let p = snowpack.piles[s.key] else { continue }
             if case .ground(let g) = s.key, g != screenIndex { continue }
-            let n = p.h.count
-            // setVertexBytes is capped at 4 KB = 1024 floats: draw long piles in chunks sharing one column.
-            var start = 0
-            while start < n - 1 || (n == 1 && start == 0) {
-                let end = min(start + 1024, n)
-                var params = PileParams(origin: [Float(s.x) - ox + Float(start) * Physics.colW, Float(s.y) - oy - p.lift],
-                                        colW: Physics.colW, depth: s.depth - 0.001, radius: s.radius,
-                                        startX: Float(start) * Physics.colW, width: Float(s.width), count: UInt32(end - start))
-                p.h.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + start * 4, length: (end - start) * 4, index: 0) }
-                enc.setVertexBytes(&params, length: MemoryLayout<PileParams>.stride, index: 2)
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: max(1, end - start - 1))
-                if end == n { break }
-                start = end - 1
-            }
+            Self.encodePile(enc, s, p, ox: ox, oy: oy)
         }
 
         // 3. Falling flakes, in front of everything.
@@ -261,6 +299,8 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         if let rect = gpu.rectPipeline { drawOutlines(enc, rect, screen: screen) }
         enc.endEncoding()
         cmd.present(drawable)
+        let meter = gpu.meter
+        cmd.addCompletedHandler { cb in meter.add(cb.gpuEndTime - cb.gpuStartTime) }
         cmd.commit()
     }
 

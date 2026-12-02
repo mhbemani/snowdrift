@@ -11,8 +11,9 @@ import simd
 final class Visit {
     /// Atlas order (VisitAtlas.rects); the gifts follow, shape × wrapping (`giftArt`).
     enum Art: Int {
-        case sleigh, deer0, deer1, deer2, parachute, sparkle, wave0, wave1
-        case snowBottom, snowMid0, snowMid1, snowHead, splat0, splat1, smear, snowball, throw0, throw1, star, streak, gift
+        case sleigh, deer0, deer1, deer2, parachute, sparkle
+        case snowBottom, snowMid0, snowMid1, snowHead, splat0, splat1, smear, snowball, throw0, throw1, star, streak
+        case cane, burst, glitter0, glitter1, glitter2, glitter3, gift
     }
     static let wrappings = 6                            // ruby, frost, candy cane, starry night, kraft, pine (make.py)
     static func giftArt(_ shape: Int, _ wrap: Int) -> Int { Art.gift.rawValue + shape * wrappings + wrap }
@@ -101,7 +102,6 @@ final class Visit {
         var release: Float                   // where the sack lets go: earlier by the gift's drift
         var target: SurfaceKey?              // the window that gets the gift; nil = the bottom (Dock / screen edge)
         var dropped = false
-        var encore = false                   // the rare surprise: a second pass, waving, no gift
         var sag: [SIMD2<Float>] = Array(repeating: .zero, count: 4)   // per rope: sag, its speed
     }
     struct Gift {
@@ -126,11 +126,11 @@ final class Visit {
 
     /// What opening a gift brings, rolled by weight (`--surprise-cycle`: in turn; `--surprise NAME`:
     /// always that one, for tests).
-    enum Surprise: String, CaseIterable { case snowman, blizzard, snowball, wish, encore }
+    enum Surprise: String, CaseIterable { case snowman, blizzard, snowball, wish, cane }
     static let surpriseWeights: [Float] = [30, 25, 25, 12, 8]
     /// Names for the menu's collection.
     static let surpriseNames: [Surprise: String] = [.snowman: "Round snowman", .blizzard: "Blizzard", .snowball: "Snowball fight",
-                                                     .wish: "Wishing star", .encore: "Santa's encore"]
+                                                     .wish: "Wishing star", .cane: "Magical candy cane"]
     /// Called when a gift brings a surprise (the menu counts them).
     var onSurprise: ((Surprise) -> Void)?
 
@@ -194,7 +194,10 @@ final class Visit {
     private var pitches: [Throw] = []
     private var wish: Wish?
     private var lastPointer: SIMD2<Float>?
-    private var encoreNext = false
+    private var cane: Cane?
+    private var dust: [Dust] = []
+    /// Set by the controller each frame: the left mouse button is down (the cane's tap).
+    var mouseDown = false
     private var opened: [(Surprise, SIMD2<Float>, SurfaceKey)] = []   // waiting for the next frame (needs the snowpack)
     var cycleSurprises = false
     var forcedSurprise: Surprise?
@@ -223,7 +226,7 @@ final class Visit {
     func sendNow(at time: Double? = nil) { nextAt = time ?? now; requested = true }
 
     var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty || !snowmen.isEmpty || !pieces.isEmpty || blizzardAt != nil
-        || !pitches.isEmpty || wish != nil }
+        || !pitches.isEmpty || wish != nil || cane != nil || !dust.isEmpty }
 
     /// The blizzard surprise, 0...1: fades in over 2 s, out over the last 4 (37.5 s in all). The renderer adds heavy,
     /// windy flakes by this much and the piles grow faster.
@@ -259,6 +262,7 @@ final class Visit {
         stepPieces(dt, sp)
         stepThrows(dt, sp)
         stepWish(dt)
+        stepCane(dt, sp)
         if let t0 = blizzardAt, now - t0 > Self.blizzardTime { blizzardAt = nil }
         sparks.removeAll { now - $0.t0 > 0.8 }
         for i in sparks.indices { sparks[i].v.y += 300 * dt; sparks[i].p += sparks[i].v * dt }
@@ -269,15 +273,6 @@ final class Visit {
     /// gift goes to the bottom of the screen (the Dock or the screen edge; in full screen, the edge).
     private func start(_ sp: Snowpack, wind: Float) -> Bool {
         guard let si = sp.screens.indices.randomElement() else { return false }
-        if encoreNext {                                                // a second pass, waving: no gift
-            encoreNext = false
-            let s = sp.screens[si].frame, minY = Float(s.minY) + Float(sp.screens[si].menuBar) + 20
-            let dir: Float = Bool.random() ? 1 : -1
-            flight = Flight(t0: now, screen: si, y0: Float.random(in: minY...max(minY, Float(s.minY) + Float(s.height) / 4)),
-                            x0: dir > 0 ? Float(s.minX) - 320 : Float(s.maxX) + 320, dir: dir, dropX: 0, release: 0,
-                            target: nil, dropped: true, encore: true)
-            return true
-        }
         let s = sp.screens[si].frame, menu = Float(sp.screens[si].menuBar)
         let minY = Float(s.minY) + menu + 20
         let maxY = max(minY, Float(s.minY) + Float(s.height) / 3 - Self.sleighTL.y - Self.sleighSize.y)
@@ -575,9 +570,8 @@ final class Visit {
                 let b = SIMD2(Float(r.midX) + dir * Float(r.width) * 0.32, y0 + Float(r.height) * 0.22)
                 wish = Wish(t0: now, rect: r, from: a, to: b)
             }
-        case .encore:
-            encoreNext = true
-            sendNow(at: now + 2)
+        case .cane:
+            cane = Cane(t0: now)
         }
     }
 
@@ -804,6 +798,123 @@ final class Visit {
         }
     }
 
+    // MARK: Magical candy cane
+
+    /// The candy cane stands in for the pointer for 45 s (the controller hides the real one meanwhile:
+    /// `CursorHider`). Its click point is on the stick, so where you click never moves. It leans with
+    /// the pointer's speed, sheds glitter and real snow (which lands and piles up) as it moves, twinkles
+    /// at rest, and a click makes it tap its hook down with a burst.
+    struct Cane {
+        var t0: Double
+        var p = SIMD2<Float>.zero, v = SIMD2<Float>.zero   // the pointer and its smoothed speed (points/s)
+        var lean: Float = -0.26, leanV: Float = 0           // starts at caneRest
+        var tapAt = -10.0, burst: SIMD2<Float>?             // the last tap, where its hook hit
+        var wasDown = true                                  // the click that opened the gift isn't a tap
+        var shed: Float = 0, snowShed: Float = 0            // distance moved since the last glitter / snow
+        var lastTwinkle = 0.0
+    }
+    /// A piece of glitter the cane shed.
+    struct Dust { var p, v: SIMD2<Float>; var born: Double; var life: Float, size: Float, spin: Float; var art: Int }
+    static let caneTime = 45.0
+    static let caneUnit: Float = 0.48                       // points per SVG unit: 17 × 47 pt on screen
+    static let caneRest: Float = -0.26                      // radians: leaning left like a pointer (-15°)
+    private static let caneHot = SIMD2<Float>(30, 48)       // the click point in candy-cane.svg
+    private static let caneCentre = SIMD2<Float>(20, 57)    // the image's centre (viewBox 2 8 36 98)
+    private static let caneHead = SIMD2<Float>(20, 15)      // the top of the hook
+    /// The tap: added to the cane's angle over 0.38 s (lift back, strike, bounce, back); the hook hits at 0.16 s.
+    private static let tapKeys: [(t: Float, a: Float)] = [(0, 0), (0.09, 0.47), (0.16, -0.82), (0.22, -0.61), (0.26, -0.70), (0.38, 0)]
+
+    /// True while the cane stands in for the pointer.
+    var caneActive: Bool { cane != nil }
+    /// Ends the cane early (the snow paused, or the menu opened): the real pointer comes back.
+    func endCane() { cane = nil }
+
+    private static func tapAngle(_ t: Float) -> Float {
+        guard t > 0, t < tapKeys.last!.t else { return 0 }
+        let i = tapKeys.lastIndex { $0.t <= t }!
+        let (a, b) = (tapKeys[i], tapKeys[i + 1])
+        let k = (t - a.t) / (b.t - a.t)
+        return a.a + (b.a - a.a) * k * k * (3 - 2 * k)                  // smoothstep between keys
+    }
+
+    private func caneAngle(_ c: Cane) -> Float { c.lean + Self.tapAngle(Float(now - c.tapAt)) }
+    private func canePoint(_ c: Cane, _ art: SIMD2<Float>) -> SIMD2<Float> {
+        c.p + rotate((art - Self.caneHot) * Self.caneUnit, caneAngle(c))
+    }
+
+    private func shedDust(at p: SIMD2<Float>, v: SIMD2<Float>, life: ClosedRange<Float> = 0.5...1.1) {
+        guard dust.count < 150 else { return }
+        dust.append(Dust(p: p, v: v, born: now, life: Float.random(in: life), size: Float.random(in: 4...8),
+                         spin: Float.random(in: -4...4), art: Art.glitter0.rawValue + Int.random(in: 0..<4)))
+    }
+
+    private func stepCane(_ dt: Float, _ sp: Snowpack) {
+        dust.removeAll { Float(now - $0.born) > $0.life }
+        for i in dust.indices { dust[i].v.y += 40 * dt; dust[i].v *= 1 - min(1, 1.5 * dt); dust[i].p += dust[i].v * dt }
+        guard var c = cane else { return }
+        if now - c.t0 > Self.caneTime { cane = nil; return }
+        if let m = sp.pointer {
+            let first = c.p == .zero
+            let moved = first ? 0 : simd_length(m - c.p)
+            c.v += ((first ? .zero : (m - c.p) / max(dt, 0.001)) - c.v) * min(1, 12 * dt)
+            c.p = m
+            // Leans back from the way it moves, on a spring, so it swings a little and settles.
+            let target = Self.caneRest - max(-0.35, min(0.35, c.v.x * 0.0005))
+            c.leanV += (120 * (target - c.lean) - 12 * c.leanV) * dt
+            c.lean += c.leanV * dt
+            // Moving: glitter from the hook every 9 points, a pinch of real snow every 40.
+            let head = canePoint(c, Self.caneHead)
+            c.shed += moved; c.snowShed += moved
+            while c.shed > 9 {
+                c.shed -= 9
+                shedDust(at: head + SIMD2(Float.random(in: -3...3), Float.random(in: -3...3)),
+                         v: -c.v * 0.08 + SIMD2(Float.random(in: -25...25), Float.random(in: -20...20)))
+            }
+            if c.snowShed > 40 {
+                c.snowShed = 0
+                sp.sprinkle(x: head.x, y: head.y, vx: -c.v.x * 0.05, vy: -20, mass: 5)
+            }
+            // At rest: now and then a twinkle by the hook.
+            if simd_length(c.v) < 20, now - c.lastTwinkle > 0.7 {
+                c.lastTwinkle = now
+                shedDust(at: head + SIMD2(Float.random(in: -7...7), Float.random(in: -7...7)), v: .zero, life: 0.6...0.9)
+            }
+        }
+        // A click: tap. The hook hits at 0.16 s: a burst, glitter and a puff of snow there.
+        if mouseDown && !c.wasDown { c.tapAt = now; c.burst = nil }
+        c.wasDown = mouseDown
+        if c.burst == nil, now - c.tapAt >= 0.16, now - c.tapAt < 1 {
+            let head = canePoint(c, Self.caneHead)
+            c.burst = head
+            for k in 0..<10 {
+                let a = Float(k) / 10 * 2 * .pi
+                shedDust(at: head, v: SIMD2(cos(a), sin(a)) * Float.random(in: 60...120))
+            }
+            sp.burst(x: head.x, y: head.y, mass: 40, speed: 0.3)
+        }
+        cane = c
+    }
+
+    private func caneItems(into out: inout [Item]) {
+        for d in dust {
+            let k = Float(now - d.born) / d.life
+            out.append(.sprite(Sprite(art: d.art, x: d.p.x, y: d.p.y, w: d.size, h: d.size, angle: d.spin * Float(now - d.born),
+                                      alpha: max(0, min(1, k * 8, (1 - k) * 2)))))
+        }
+        guard let c = cane, c.p != .zero else { return }
+        let t = Float(now - c.t0), alpha = max(0, min(1, t / 0.3, (Float(Self.caneTime) - t) / 0.5))
+        let centre = canePoint(c, Self.caneCentre)
+        out.append(.sprite(Sprite(art: Art.cane.rawValue, x: centre.x, y: centre.y, w: 36 * Self.caneUnit, h: 98 * Self.caneUnit,
+                                  angle: caneAngle(c), alpha: alpha)))
+        if let b = c.burst {
+            let k = Float(now - c.tapAt - 0.16) / 0.3
+            if k < 1 {
+                let size = 24 * (0.6 + 0.6 * k)
+                out.append(.sprite(Sprite(art: Art.burst.rawValue, x: b.x, y: b.y, w: size, h: size, alpha: 1 - k * k)))
+            }
+        }
+    }
+
     // MARK: What to draw
 
     /// Everything to draw this frame, back to front.
@@ -814,7 +925,7 @@ final class Visit {
             let t = Float(now - f.t0)
             let flip = f.dir
             let sp = Self.pose(-1, t), sleighC = toGlobal(f, sp.center, t)
-            let sleighArt = f.encore ? (Int(t * 3) % 2 == 0 ? Art.wave0 : Art.wave1).rawValue : Art.sleigh.rawValue
+            let sleighArt = Art.sleigh.rawValue
             out.append(.sprite(Sprite(art: sleighArt, x: sleighC.x, y: sleighC.y, w: flip * Self.sleighSize.x, h: Self.sleighSize.y,
                                       angle: flip * sp.angle)))
             for far in [true, false] {
@@ -890,6 +1001,7 @@ final class Visit {
             out.append(.sprite(Sprite(art: p.art, x: c.x, y: c.y, w: p.size.x, h: p.size.y, angle: p.angle)))
         }
         wishItems(into: &out)
+        caneItems(into: &out)
         for s in sparks {
             let k = Float(now - s.t0) / 0.8, size = 24 * Self.giftUnit * (1 - k) * 0.9
             out.append(.sprite(Sprite(art: Art.sparkle.rawValue, x: s.p.x, y: s.p.y, w: size, h: size, angle: k * 4, alpha: 1 - k * k)))

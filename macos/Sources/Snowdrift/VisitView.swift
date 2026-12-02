@@ -129,6 +129,9 @@ final class VisitView {
         updateGifts(resting)
         CATransaction.commit()
         for si in panels.keys where used[si] == nil { closePanel(si) }
+        // The candy cane is the pointer: above menus and everything, like the real one.
+        let level: NSWindow.Level = visit.caneActive ? NSWindow.Level(Int(CGWindowLevelForKey(.cursorWindow))) : .statusBar
+        for p in panels.values where p.panel.level != level { p.panel.level = level }
     }
 
     private func apply(_ s: Visit.Sprite, to layer: CALayer, origin o: CGPoint, z: Int) {
