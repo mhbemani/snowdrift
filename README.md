@@ -31,6 +31,7 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M9 | Softer snow (smoothed, shaded piles; window snow that leans, sloshes and bounces; powder on fast pushes), snow kept across Spaces, a notice when the Mac is busy | ✅ macOS 1.2 · Windows next |
 | M10 | Exact Dock (Accessibility, opt-in), Apple's continuous window corners (measured) | ✅ macOS 1.2.1 · Windows next |
 | M11 | Precise Corners (each window's own corner, measured once; Screen Recording, opt-in), snow tucked behind its window's corners, snow that stays on through Space switches | ✅ macOS 1.2.2 · Windows next |
+| M12 | The Snowdrift window (sidebar: Home, Snow, Appearance, Santa & Gifts, Accuracy, System, About), snow colour / flake size / depth / where it settles, how often Santa comes, Check for Updates, a shorter ❄ menu | ✅ on `main` · next release |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
