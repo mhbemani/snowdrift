@@ -11,13 +11,18 @@ SIGN_ID=${SIGN_ID:--}                     # "-" = ad-hoc
 APP=dist/Snowdrift.app
 
 echo "› Building (arm64 + x86_64)…"
-swift build -c release --triple arm64-apple-macosx14.0
-swift build -c release --triple x86_64-apple-macosx14.0
+# One scratch folder per architecture (newer SwiftPM puts every triple's product in the same folder, so the
+# second build would overwrite the first), and the binary's path asked from SwiftPM, not assumed.
+for arch in arm64 x86_64; do
+  swift build -c release --triple $arch-apple-macosx14.0 --scratch-path .build/app-$arch
+done
+ARM=$(swift build -c release --triple arm64-apple-macosx14.0 --scratch-path .build/app-arm64 --show-bin-path)/Snowdrift
+X86=$(swift build -c release --triple x86_64-apple-macosx14.0 --scratch-path .build/app-x86_64 --show-bin-path)/Snowdrift
 
 echo "› Assembling $APP"
 rm -rf dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-lipo -create .build/arm64-apple-macosx/release/Snowdrift .build/x86_64-apple-macosx/release/Snowdrift \
+lipo -create "$ARM" "$X86" \
      -output "$APP/Contents/MacOS/Snowdrift"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -44,7 +49,14 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 echo "› Signing (${SIGN_ID})"
 # Hardened runtime; no entitlements needed (no network, no sandbox exceptions, no permissions).
-codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
+# Self-signed ("-") apps are otherwise identified by macOS only by this exact build's hash, so a permission
+# the user allowed (Accessibility for Precise Dock) stops applying after every rebuild or update. Naming the
+# app's identifier as its designated requirement keeps one approval working across builds.
+if [ "$SIGN_ID" = "-" ]; then
+  codesign --force --options runtime --timestamp=none --sign - -r='designated => identifier "com.mhbemani.snowdrift"' "$APP"
+else
+  codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
+fi
 codesign --verify --strict --verbose=1 "$APP"
 
 echo "› Zipping"

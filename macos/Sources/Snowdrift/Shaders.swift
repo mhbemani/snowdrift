@@ -83,17 +83,28 @@ vertex VOut clumpVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 }
 
 // Occluders: window / Dock / menu bar rects, depth only.
-struct Occ { float4 r; float depth; float pad0, pad1, pad2; };
-struct OOut { float4 pos [[position]]; };
+struct Occ { float4 r; float depth; float radius; float pad1, pad2; };
+struct OOut { float4 pos [[position]]; float2 local; float2 size [[flat]]; float radius [[flat]]; };
 vertex OOut occVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                       constant Occ *o [[buffer(0)]], constant Uniforms &u [[buffer(1)]]) {
     float2 c = float2(vid & 1, vid >> 1);
     OOut out;
     out.pos = toNDC(o[iid].r.xy + c * o[iid].r.zw, u.viewSize);
     out.pos.z = o[iid].depth;
+    out.local = c * o[iid].r.zw;
+    out.size = o[iid].r.zw;
+    out.radius = o[iid].radius;
     return out;
 }
-fragment float4 occFragment() { return float4(0); }      // color writes are masked off
+// A window hides what's behind it in its own rounded shape (its corners let the snow behind show).
+fragment float4 occFragment(OOut in [[stage_in]]) {
+    float r = in.radius;
+    if (r > 0.0) {
+        float2 q = min(in.local, in.size - in.local);           // distance to the nearest sides
+        if (q.x < r && q.y < r && length(float2(r) - q) > r) discard_fragment();
+    }
+    return float4(0);                                        // color writes are masked off
+}
 
 // Piles: one quad per column. The top is the heights smoothed over 7 columns (binomial weights), so
 // single-column spikes read as soft mounds; the physics keeps the raw heights. The quad reaches 2 pt
@@ -101,7 +112,7 @@ fragment float4 occFragment() { return float4(0); }      // color writes are mas
 // line on the very edge (so it reads on white windows), a bright rim, light from the upper left on
 // the slopes, bluer deeper down, and a soft contact shadow at the base. Premultiplied output.
 // origin = this chunk's left x and the surface's top y; startX = chunk start within the surface
-struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; float lean; float squash; float continuous; };
+struct PileParams { float2 origin; float colW; float depth; float radius; float startX; float width; uint count; float lean; float squash; float continuous; uint profileCount; };
 // Apple's continuous window corner (Physics.continuousCorner): drop / radius at d = (i + 0.5)/16 radii.
 constant float cornerTable[25] = { 0.9988, 0.6312, 0.4950, 0.4050, 0.3325, 0.2719, 0.2175, 0.1713, 0.1363, 0.1094, 0.0850, 0.0625, 0.0563, 0.0462, 0.0369, 0.0294, 0.0219, 0.0175, 0.0138, 0.0106, 0.0081, 0.0056, 0.0031, 0.0013, 0.0000 };
 struct POut { float4 pos [[position]]; float up; float top; float slope; };
@@ -111,8 +122,15 @@ static float smoothH(constant float *h, int i, uint count) {
     for (int k = 0; k < 7; k++) s += w[k] * h[clamp(i + k - 3, 0, int(count) - 1)];
     return s / 64.0;
 }
-static float cornerBase(constant PileParams &p, float lx) {
+static float cornerBase(constant PileParams &p, constant float *profile, float lx) {
     float d = min(lx, p.width - lx), base = 0.0;
+    if (p.profileCount > 0) {                                   // the window's measured corner (Surface.drop)
+        float t = max(0.0, d - 0.5);
+        uint i = uint(t);
+        if (i >= p.profileCount) return 0.0;
+        float b = i + 1 < p.profileCount ? profile[i + 1] : 0.0;
+        return mix(profile[i], b, t - float(i));
+    }
     if (p.continuous > 0.5 && p.radius > 0.0) {
         float t = max(0.0, d / p.radius * 16.0 - 0.5);
         int i = int(t);
@@ -123,12 +141,12 @@ static float cornerBase(constant PileParams &p, float lx) {
 }
 vertex POut pileVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                        constant float *h [[buffer(0)]], constant Uniforms &u [[buffer(1)]],
-                       constant PileParams &p [[buffer(2)]]) {
+                       constant PileParams &p [[buffer(2)]], constant float *profile [[buffer(3)]]) {
     uint right = vid & 1, top = vid >> 1;
     int c = int(iid + right);
     float hs = smoothH(h, c, p.count) * (1.0 + p.squash);
     // Rounded window corners: the base follows the curve (same formula as Surface.drop on the CPU).
-    float base = cornerBase(p, p.startX + float(c) * p.colW);
+    float base = cornerBase(p, profile, p.startX + float(c) * p.colW);
     float up = top == 1 ? hs + 2.0 : 0.0;
     // The wobble leans the snow's top sideways, more the deeper the snow (its base stays put).
     float2 pos = float2(p.origin.x + float(c) * p.colW + p.lean * min(up, 10.0) / 10.0, p.origin.y + base - up);

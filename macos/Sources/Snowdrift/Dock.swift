@@ -117,43 +117,6 @@ extension DockInfo {
     }
 }
 
-/// The one-time offer: "measure the Dock exactly", with Allow / Not Now. Shown on first launch, and
-/// once again for a new version if the permission was allowed before but macOS dropped it (the app is
-/// self-signed, so an update can look like a different app to macOS).
-@MainActor
-final class DockAccessNotice: NSObject {
-    private var panel: NSPanel?
-    var onAllow: (() -> Void)?
-
-    func show() {
-        guard panel == nil else { return }
-        let width: CGFloat = 384
-        let head = BusyNotice.header(symbol: "dock.rectangle", title: "Let the snow fit your Dock exactly",
-                                     subtitle: "Snowdrift can read the Dock's real size, so snow sits right on it whatever you pin, open or minimize. macOS asks you to allow this under Accessibility. Snowdrift only reads where the Dock is; it doesn't see or control anything else.")
-        let later = NSButton(title: "Not Now", target: self, action: #selector(laterTapped))
-        later.bezelStyle = .rounded
-        let allow = NSButton(title: "Allow…", target: self, action: #selector(allowTapped))
-        allow.bezelStyle = .rounded
-        allow.keyEquivalent = "\r"
-        allow.bezelColor = .controlAccentColor
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttons = NSStackView(views: [spacer, later, allow])
-        buttons.spacing = 8
-        let all = NSStackView(views: [head, buttons])
-        all.orientation = .vertical
-        all.alignment = .leading
-        all.spacing = 14
-        all.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 14, right: 16)
-        for v in [head, buttons] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalToConstant: width - 32).isActive = true }
-        panel = BusyNotice.present(all, width: width)
-    }
-
-    private func close() { if let p = panel { panel = nil; BusyNotice.dismiss(p) } }
-    @objc private func laterTapped() { close() }
-    @objc private func allowTapped() { close(); onAllow?() }
-}
-
 private extension CGFloat {
     func clamped(_ lo: CGFloat, _ hi: CGFloat) -> CGFloat { Swift.min(hi, Swift.max(lo, self)) }
 }

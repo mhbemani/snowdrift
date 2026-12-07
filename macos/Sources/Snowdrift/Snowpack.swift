@@ -21,6 +21,8 @@ final class Snowpack {
     private(set) var screens: [ScreenInfo]
     private(set) var surfaces: [Surface] = []
     private(set) var piles: [SurfaceKey: Pile] = [:]
+    /// Windows' measured corners (Precise Corners), by window.
+    var cornerProfiles: [CGWindowID: [Float]] = [:]
     private(set) var clumps: [Clump] = []
     private(set) var dockRect: CGRect?
     /// Screens with an app in full screen (no Santa visits there).
@@ -38,6 +40,11 @@ final class Snowpack {
     /// kept as it was and put back when the window returns. Dropped once the window is closed.
     private var parked: [CGWindowID: Pile] = [:]
     private var lastParkCheck: CFTimeInterval = 0
+    /// The last time the mouse button was down: a window moving fast with it up is moved by the system
+    /// (a Space switch slides every window off and back at 5,000–8,000 pt/s, measured), not by the user.
+    private var lastMouseDown: CFTimeInterval = 0
+    /// Until then a window is being moved by the system (the renderers draw at the display's top rate).
+    private(set) var systemMotionUntil: CFTimeInterval = 0
     private var mapsDirty = true
     private var lastMouse: SIMD2<Float>?
     private var mouseWasDown = false
@@ -118,7 +125,8 @@ final class Snowpack {
         buildSurfaces(windows: windows, sampled: sampled, now: now)
         syncPiles()
         pruneParked(now)
-        moveWindowSnow(fdt)
+        if mouseDown { lastMouseDown = now }
+        moveWindowSnow(fdt, now: now)
         plow(fdt)
         simTime += min(dt, 0.25)
         while simTime >= Physics.tick {
@@ -165,9 +173,15 @@ final class Snowpack {
                 if piles[.window(w.id)] != nil { log("window \(w.id) skipped as a surface: frame \(f) (no screen / top under menu bar)") }
                 continue
             }
-            next.append(Surface(key: .window(w.id), x: f.minX, y: f.minY, width: f.width, height: f.height,
+            // The corner: measured for this window (Precise Corners) or the standard one. Snow sits only
+            // from the flat top along the first two-thirds of the corner's curve; the window hides the rest.
+            let profile = cornerProfiles[w.id] ?? Self.standardCorner
+            let cut = Self.along(profile, share: Physics.cornerSnowShare)
+            guard f.width > CGFloat(2 * cut) + 8 else { continue }
+            next.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
                                 depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax,
-                                radius: Physics.windowCornerRadius, continuous: true, vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
+                                profile: profile, cornerOffset: cut, body: f, bodyRadius: profile.first ?? 0,
+                                vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
         }
         if let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
             next.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
@@ -197,7 +211,8 @@ final class Snowpack {
                 }
                 if before != p.h.count { mapsDirty = true }
             } else if case .window(let id) = s.key, let p = parked.removeValue(forKey: id) {
-                p.contact = true; p.slabReady = false; p.sideReady = false; p.lift = 0   // fresh motion state
+                p.resetMotion()                                  // fresh: not the animation's speed
+                p.riding = true                                  // it may still be easing in
                 _ = p.resize(to: cols)                           // back from another Space: its snow returns
                 piles[s.key] = p
                 log("window \(s.key) is back: \(Int(p.mass)) pt² of snow put back")
@@ -238,12 +253,55 @@ final class Snowpack {
         parked = parked.filter { existing.contains($0.key) }
     }
 
+    /// The standard window corner (Apple's continuous corner at Physics.windowCornerRadius) as a profile:
+    /// drop in pt at d = i + 0.5 pt from the side.
+    static let standardCorner: [Float] = {
+        let r = Physics.windowCornerRadius, table = Physics.continuousCorner
+        return (0..<Int(1.5 * r)).map { i -> Float in
+            let t = max(0, (Float(i) + 0.5) / r * 16 - 0.5), k = Int(t)
+            guard k < table.count - 1 else { return 0 }
+            return r * (table[k] + (table[k + 1] - table[k]) * (t - Float(k)))
+        }.filter { $0 > 0 }
+    }()
+
+    /// The point `share` of the way along the corner's curve (by length) from the flat top, as its distance
+    /// from the window's side (pt). The curve runs from (d = count, drop 0) down to (0, count) on the side.
+    static func along(_ profile: [Float], share: Float) -> Float {
+        guard !profile.isEmpty else { return 0 }
+        var pts: [(d: Float, y: Float)] = [(Float(profile.count), 0)]
+        for i in stride(from: profile.count - 1, through: 0, by: -1) { pts.append((Float(i) + 0.5, profile[i])) }
+        pts.append((0, Float(profile.count)))      // a corner is symmetric: it meets the side as far down as it reaches in
+        var lengths: [Float] = [], total: Float = 0
+        for k in 1..<pts.count { let l = hypot(pts[k].d - pts[k - 1].d, pts[k].y - pts[k - 1].y); lengths.append(l); total += l }
+        var run: Float = 0
+        for (k, l) in lengths.enumerated() {
+            if run + l >= total * share {
+                let f = (total * share - run) / max(l, 0.0001)
+                return pts[k].d + (pts[k + 1].d - pts[k].d) * f
+            }
+            run += l
+        }
+        return 0
+    }
+
     // MARK: Window motion
 
-    private func moveWindowSnow(_ dt: Float) {
+    private func moveWindowSnow(_ dt: Float, now: CFTimeInterval) {
         let maxThrowSpeed = (2 * Physics.slabGravity * Physics.maxThrowCm * pointsPerCm).squareRoot()
+        let handsOff = now - lastMouseDown > 0.3                  // the tracker trails a release a little
         for s in surfaces {
             guard case .window = s.key, let p = piles[s.key] else { continue }
+            // Moved fast by the system (a Space switch, coming back from one): the snow rides along with
+            // its window and starts fresh after, instead of taking the animation's speed for its own.
+            // It stays locked on through the animation's slow ease-out, until the window stands still.
+            let speed = hypot(s.vx, s.vy)
+            if handsOff && (speed > 1500 || (p.riding && speed > 1)) {
+                p.riding = true
+                p.resetMotion()
+                systemMotionUntil = now + 0.5
+                continue
+            }
+            if p.riding { p.riding = false; log("window \(s.key) stopped after a system move: its snow rides on normally") }
             let wasLifted = p.lift > 0
             if p.stepSlab(yw: Float(s.y), vw: s.vy, dt: dt, maxThrowSpeed: maxThrowSpeed) == nil {
                 log("window \(s.key) slab broke: lift \(Int(p.lift)) pt, slab speed \(Int(p.slabV)) pt/s, window speed \(Int(s.vy)) pt/s")
@@ -302,7 +360,8 @@ final class Snowpack {
         let order = surfaces.filter { $0.key == .dock } + surfaces.filter { $0.key != .dock }
         for s in order {
             let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
-            if s.height > 0 && m.x >= sx && m.x < sx + w && m.y >= sy && m.y < sy + Float(s.height) { return }
+            let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the pointer over a window hides what's behind
+            if s.height > 0 && b.contains(CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))) { return }
             guard m.x + r >= sx, m.x - r < sx + w, let p = piles[s.key] else { continue }
             guard m.y - r <= sy - p.lift else { continue }            // the circle reaches above the base
             let before = debugLog ? p.h : []
@@ -357,11 +416,6 @@ final class Snowpack {
                 guard pile.mean < Physics.fullAt * mapSurfaces[k].maxHeight else { continue }
                 let x = Float(s.frame.minX) + (Float(j) + Float.random(in: 0..<1)) * Float(s.frame.width) / Float(Physics.mapSize)
                 pile.deposit(col: Int((x - Float(mapSurfaces[k].x)) / Physics.colW), mass: volume)
-                // Snow sifts under the Dock too: the ground below it fills like the rest of the bottom
-                // (the Dock hides what's behind it; the strip under it shows).
-                if mapSurfaces[k].key == .dock, let ground = piles[.ground(si)], ground.mean < Physics.fullAt * Physics.groundMax {
-                    ground.deposit(col: Int((x - Float(s.frame.minX)) / Physics.colW), mass: volume)
-                }
                 mapsDirty = true
             }
         }

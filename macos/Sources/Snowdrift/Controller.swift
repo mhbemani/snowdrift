@@ -71,7 +71,16 @@ final class Controller: NSObject {
     }
     private lazy var load = LoadWatch(meter: gpu.meter)
     private let busyNotice = BusyNotice()
-    private let dockNotice = DockAccessNotice()
+    private let dockNotice = PermissionNotice()
+    private let cornerNotice = PermissionNotice()
+    private let corners = CornerProbe()
+    private weak var preciseDockItem: NSMenuItem?
+    private weak var preciseCornersItem: NSMenuItem?
+    /// The user chose Allow for Precise Corners (a later loss of the permission is worth one more ask).
+    private var cornersWanted: Bool {
+        get { defaults.bool(forKey: "cornersWanted") }
+        set { defaults.set(newValue, forKey: "cornersWanted") }
+    }
     /// The user chose Allow for the exact Dock (so a later loss of the permission is worth one more ask).
     private var dockAccessWanted: Bool {
         get { defaults.bool(forKey: "dockAccessWanted") }
@@ -102,9 +111,46 @@ final class Controller: NSObject {
         observeSystem()
         busyNotice.onQuit = { NSApp.terminate(nil) }
         busyNotice.onNeverAgain = { [weak self] in self?.warnWhenBusy = false; self?.buildMenu() }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkLoad(); self?.readDock() } }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkLoad(); self?.readDock(); self?.measureCorners() }
+        }
         RunLoop.main.add(timer, forMode: .common)
+        corners.log = snowpack.debugLog
+        if snowpack.debugLog { print("corners: Screen Recording \(CornerProbe.allowed ? "allowed" : "not allowed")") }
         offerDockAccess()
+        offerCorners()
+    }
+
+    /// Precise Corners: every 2 s, windows seen for the first time get their corner measured once
+    /// (nothing happens when no new window appeared).
+    private func measureCorners() {
+        let ids = snowpack.surfaces.compactMap { s -> CGWindowID? in if case .window(let id) = s.key { return id } else { return nil } }
+        guard CornerProbe.allowed || !snowpack.cornerProfiles.isEmpty else { return }
+        let existing = Set((CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .compactMap { ($0[kCGWindowNumber as String] as? NSNumber).map { CGWindowID($0.uint32Value) } })
+        corners.update(ids, exists: { existing.contains($0) || ids.contains($0) }) { [weak self] in
+            guard let self else { return }
+            self.snowpack.cornerProfiles = self.corners.profiles
+        }
+    }
+
+    /// Offered like Precise Dock: on first launch, and once per new version if allowed before but dropped.
+    private func offerCorners() {
+        guard !CornerProbe.allowed else { return }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        let offered = defaults.string(forKey: "cornersOffered")
+        guard offered == nil || (cornersWanted && offered != version) else { return }
+        defaults.set(version, forKey: "cornersOffered")
+        cornerNotice.onAllow = { [weak self] in self?.allowCorners() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.cornerNotice.show(symbol: "macwindow", title: "Let the snow fit every window's corners",
+                                    text: "Apps round their windows differently. Snowdrift can look once at each new window's top corner to match its shape exactly. macOS asks you to allow this under Screen Recording. Snowdrift only looks at window corners, once per window, and never saves or sends anything.")
+        }
+    }
+
+    private func allowCorners() {
+        cornersWanted = true
+        CornerProbe.requestAccess()
     }
 
     /// The exact Dock, when Accessibility is allowed: re-read every 2 s (a tenth of a millisecond).
@@ -124,7 +170,10 @@ final class Controller: NSObject {
         guard offered == nil || (dockAccessWanted && offered != version) else { return }
         defaults.set(version, forKey: "dockAccessOffered")
         dockNotice.onAllow = { [weak self] in self?.allowDockAccess() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.dockNotice.show() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.dockNotice.show(symbol: "dock.rectangle", title: "Let the snow fit your Dock exactly",
+                                  text: "Snowdrift can read the Dock's real size, so snow sits right on it whatever you pin, open or minimize. macOS asks you to allow this under Accessibility. Snowdrift only reads where the Dock is; it doesn't see or control anything else.")
+        }
     }
 
     private func allowDockAccess() {
@@ -203,7 +252,20 @@ final class Controller: NSObject {
 
     // MARK: Santa's visit
 
+    /// While the system moves windows (a Space switch), draw at the display's top rate so the snow keeps
+    /// up with them; back to the normal rate after.
+    private var boosted = false
+    private func boostDuringSystemMotion(_ now: CFTimeInterval) {
+        let want = now < snowpack.systemMotionUntil
+        guard want != boosted else { return }
+        boosted = want
+        for o in overlays {
+            o.view.preferredFramesPerSecond = want ? (o.panel.screen?.maximumFramesPerSecond ?? currentFPS) : currentFPS
+        }
+    }
+
     private func visitFrame(_ now: CFTimeInterval) {
+        boostDuringSystemMotion(now)
         visit.mouseDown = NSEvent.pressedMouseButtons & 1 != 0
         visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
         CursorHider.set(hidden: visit.caneActive)                    // the candy cane stands in for the pointer
@@ -338,7 +400,12 @@ final class Controller: NSObject {
         menu.addItem(opened)
         let precise = item("Precise Dock…", #selector(preciseDock(_:)))
         precise.state = DockInfo.accessAllowed ? .on : .off
+        preciseDockItem = precise
         menu.addItem(precise)
+        let preciseCorners = item("Precise Corners…", #selector(preciseCorners(_:)))
+        preciseCorners.state = CornerProbe.allowed ? .on : .off
+        preciseCornersItem = preciseCorners
+        menu.addItem(preciseCorners)
         let warn = item("Warn When Mac Is Busy", #selector(toggleWarn(_:)))
         warn.state = warnWhenBusy ? .on : .off
         menu.addItem(warn)
@@ -427,6 +494,15 @@ final class Controller: NSObject {
         }
     }
 
+    /// Off: asks macOS for Screen Recording. On: opens its settings pane (only the user can switch it off).
+    @objc private func preciseCorners(_ sender: NSMenuItem) {
+        if CornerProbe.allowed {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        } else {
+            allowCorners()
+        }
+    }
+
     @objc private func toggleWarn(_ sender: NSMenuItem) {
         warnWhenBusy.toggle()
         buildMenu()
@@ -444,6 +520,8 @@ final class Controller: NSObject {
 /// comes back while it's open.
 extension Controller: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        preciseDockItem?.state = DockInfo.accessAllowed ? .on : .off     // the permissions as macOS has them now
+        preciseCornersItem?.state = CornerProbe.allowed ? .on : .off
         visit.endCane()
         CursorHider.set(hidden: false)
     }

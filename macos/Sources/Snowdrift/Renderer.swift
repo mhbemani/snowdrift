@@ -12,8 +12,8 @@ import MetalKit
 
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
 private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1 }   // 24 B, matches MSL
-private struct Occ { var r: SIMD4<Float>; var depth: Float; var p0: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
-private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash, continuous: Float }   // 48 B
+private struct Occ { var r: SIMD4<Float>; var depth: Float; var radius: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
+private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash, continuous: Float; var profileCount: UInt32 }   // 48 B
 
 enum GPUError: Error { case unavailable(String) }
 
@@ -167,10 +167,12 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
             // The slide's part of a column not applied yet is drawn too, so sliding snow glides instead of
             // stepping 2 pt at a time; lean and squash are the wobble (stepWobble).
             var params = PileParams(origin: [Float(s.x) - ox + Float(start) * Physics.colW + p.slideOffset, Float(s.y) - oy - p.lift],
-                                    colW: Physics.colW, depth: s.depth - 0.001, radius: s.radius,
+                                    colW: Physics.colW, depth: s.body == nil ? s.depth - 0.001 : s.depth + 0.0005, radius: s.radius,   // a window's snow: just behind it
                                     startX: Float(start) * Physics.colW, width: Float(s.width), count: UInt32(end - start),
-                                    lean: p.lean, squash: p.squash, continuous: s.continuous ? 1 : 0)
+                                    lean: p.lean, squash: p.squash, continuous: s.continuous ? 1 : 0, profileCount: UInt32(s.profile?.count ?? 0))
             p.h.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + start * 4, length: (end - start) * 4, index: 0) }
+            let corner = s.profile.flatMap { $0.isEmpty ? nil : $0 } ?? [0]      // the window's measured corner, if any
+            corner.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 3) }
             enc.setVertexBytes(&params, length: MemoryLayout<PileParams>.stride, index: 2)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: max(1, end - start - 1))
             if end == n { break }
@@ -231,7 +233,8 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         occ.removeAll(keepingCapacity: true)
         for s in snowpack.surfaces {
             if case .ground = s.key { continue }
-            occ.append(Occ(r: [Float(s.x) - ox, Float(s.y) - oy, Float(s.width), Float(s.height)], depth: s.depth))
+            let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the whole window, rounded like it
+            occ.append(Occ(r: [Float(b.minX) - ox, Float(b.minY) - oy, Float(b.width), Float(b.height)], depth: s.depth, radius: s.bodyRadius))
         }
         let ms = snowpack.screens[screenIndex].menuBar
         if ms > 0 { occ.append(Occ(r: [0, 0, Float(screen.width), Float(ms)], depth: 0.05)) }

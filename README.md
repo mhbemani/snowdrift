@@ -4,7 +4,7 @@ Snow that falls over your whole desktop (macOS and Windows), piles up on your wi
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
-> macOS 1.2 and Windows 1.1 are out: download from [Releases](../../releases).
+> macOS 1.2.2 and Windows 1.1 are out: download from [Releases](../../releases).
 
 ## Status
 
@@ -20,7 +20,8 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M7 | Santa's visit: a sleigh and four reindeer cross the screen and parachute a gift onto a window | ✅ macOS 1.1 · Windows 1.1 |
 | M8 | Gift surprises: round snowman, blizzard, snowball fight, wishing star, magical candy cane (Santa's encore until 1.1, still on Windows 1.1); a collection in the menu | ✅ macOS 1.2 · Windows 1.1 |
 | M9 | Softer snow (smoothed, shaded piles; window snow that leans, sloshes and bounces; powder on fast pushes), snow kept across Spaces, a notice when the Mac is busy | ✅ macOS 1.2 · Windows next |
-| M10 | Exact Dock (Accessibility, opt-in), Apple's continuous window corners (measured), snow under the Dock | ✅ macOS 1.2.1 · Windows next |
+| M10 | Exact Dock (Accessibility, opt-in), Apple's continuous window corners (measured) | ✅ macOS 1.2.1 · Windows next |
+| M11 | Precise Corners (each window's own corner, measured once; Screen Recording, opt-in), snow tucked behind its window's corners, snow that stays on through Space switches | ✅ macOS 1.2.2 · Windows next |
 
 The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sheet.pdf). The Windows version's plan: [docs/windows-plan.md](docs/windows-plan.md).
 
@@ -41,7 +42,9 @@ The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sh
 - **Prediction.** Window positions are extrapolated to the moment the frame reaches the screen, so snow doesn't trail a dragged window.
 - **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation at full Retina sharpness (the snow draws at 1x) in a full-screen window that exists only while something moves; a resting gift lives in its own small window, and layers are only touched when the picture changed (it wiggles every ~5 s). Profiled, a whole visit costs about 0.3% of one core (0.6% for the wishing star, the busiest moment), and a resting gift or snowman nothing measurable. The art is one 1024×824 sprite sheet, decoded when a visit starts and freed when it ends (memory goes back to idle): the team, the parachute, gifts in four shapes (classic, big square, 2:1, 3:1) and six wrappings (ruby, frost, candy cane, starry night, kraft, pine), and the surprises. Long gifts hang at a slant and land flat. The blizzard's extra flakes are stateless GPU particles like the rest and exist only while it lasts. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
 - **Zero cost when nobody's looking.** Drawing and window polling stop entirely while snow is off, the screen is locked, the screensaver runs or the displays sleep; Low Power Mode halves the frame rate.
-- **No permissions, no network.** Only window rectangles are read (no titles, no pixels), so it never asks for Screen Recording or Accessibility.
+- **Each window's own corner, measured once.** Apps round their windows differently (Finder about 16 pt, Telegram about 29 pt) and macOS reports none of it: the window server keeps every window as a plain rectangle. With Precise Corners on, the first time a window shows up its top-left 40×40 pt are captured once (that window alone, without its shadow) and the transparency gives the curve; it's kept until the window closes. Snow covers the first two-thirds of the curve and tucks just behind its own window, while staying in that window's place among the others.
+- **Space switches.** A window the system moves (coming back from another Space or a full-screen app) carries its snow locked on until it stops, and the frame rate goes up for those moments.
+- **No permissions needed, no network.** By default only window rectangles are read (no titles, no pixels). Precise Dock (Accessibility) and Precise Corners (Screen Recording) are optional; each is offered once, and nothing is saved or sent.
 
 Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depends on system load) and 20–50 MB of memory at 60 fps.
 
@@ -49,13 +52,13 @@ Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depen
 
 ### macOS
 
-1. Download `Snowdrift-1.2.1.zip` from [Releases](../../releases) and unzip it.
+1. Download `Snowdrift-1.2.2.zip` from [Releases](../../releases) and unzip it.
 2. Move **Snowdrift.app** to your Applications folder.
 3. Open it. The first time, macOS says it can't check the app (it's signed by me, not notarized by Apple):
    open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. You only do this once.
 4. A ❄ appears in the menu bar. Turn on **Launch at Login** there if you want it every day.
 
-Works on Apple Silicon and Intel Macs with macOS 14 or later. It asks for no permissions and uses no network.
+Works on Apple Silicon and Intel Macs with macOS 14 or later. It needs no permissions (two optional ones make the Dock and corners exact) and uses no network.
 
 ### Windows
 
@@ -68,7 +71,7 @@ Windows 11 (Windows 10 should work), x64, any DirectX 11.1 graphics. Settings ar
 ## Build
 
 ```bash
-macos/scripts/build-app.sh 1.2.1      # → macos/dist/Snowdrift.app and Snowdrift-1.2.1.zip (universal, ad-hoc signed)
+macos/scripts/build-app.sh 1.2.2      # → macos/dist/Snowdrift.app and Snowdrift-1.2.2.zip (universal, ad-hoc signed by its identifier, so permissions survive updates)
 ```
 
 With a paid Apple developer account, set `SIGN_ID="Developer ID Application: …"` before running it (then notarize the zip with `notarytool`).
@@ -98,7 +101,7 @@ cd macos && swift run -c release Snowdrift
 | `--pile-test F` | draw sample piles off-screen with the real shaders and save them 4× magnified as PNG `F` |
 | `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops, ropes sag, reindeer out of step) and exit |
 
-The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Precise Dock… (off until you allow it: with macOS's Accessibility permission Snowdrift reads the Dock's real size, read-only, so snow fits it exactly whatever you pin, open or minimize; without it the Dock is estimated from its settings; offered once at first launch), Warn When Mac Is Busy (on by default: if the CPU or GPU stays at 85% or more for 10 seconds, a small notice at the top of the screen that doesn't take focus shows what Snowdrift itself uses and offers to quit it; then it stays quiet for 30 minutes), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
+The snowflake in the menu bar has: Snow on/off, Snowfall (Light / Medium / Heavy), Wind (Calm / Breeze / Windy), Clear All Snow, Santa Visits (on by default), Send Santa Now, Gifts Opened (your collection: how often each surprise turned up), Precise Dock… (off until you allow it: with macOS's Accessibility permission Snowdrift reads the Dock's real size, read-only, so snow fits it exactly whatever you pin, open or minimize; without it the Dock is estimated from its settings; offered once at first launch), Precise Corners… (off until you allow it: with Screen Recording, each window's corner is measured once from its own image so snow fits apps with bigger or smaller rounding; nothing is saved or sent; offered once), Warn When Mac Is Busy (on by default: if the CPU or GPU stays at 85% or more for 10 seconds, a small notice at the top of the screen that doesn't take focus shows what Snowdrift itself uses and offers to quit it; then it stays quiet for 30 minutes), Hide from Screen Sharing (on by default), Launch at Login (in the app), and Quit. Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
 
 **Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock (or taskbar) or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
 
@@ -124,7 +127,8 @@ macOS files, under `macos/Sources/Snowdrift/` unless noted:
 | `Model.swift` | surfaces, lumps, piles and the per-pile physics (slab, friction, plow hill, slumping) |
 | `Physics.swift` | every tunable, in one place |
 | `WindowTracker.swift` | window positions on a background thread (no permissions) |
-| `Dock.swift` | the Dock's platter from its layout |
+| `Dock.swift` | the Dock's platter from its layout, or exactly via Accessibility |
+| `CornerProbe.swift` | Precise Corners: each window's corner, measured once; the permission offer |
 | `Renderer.swift`, `Shaders.swift` | Metal: shared GPU setup, per-screen drawing, the shaders |
 | `Visit.swift` | Santa's visit: schedule, the team's motion and ropes, the gift's fall, landing and ride |
 | `VisitView.swift`, `VisitAtlas.swift` | draws the visit with Core Animation; the sprite sheet (generated) |

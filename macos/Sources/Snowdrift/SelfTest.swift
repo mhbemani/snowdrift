@@ -158,6 +158,20 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     if forward < 1 { fail.append("wobble: a stop didn't slosh the snow forward (\(forward) pt)") }
     if settled < 0 || settled > 90 { fail.append("wobble: still moving \(settled < 0 ? "after 2 s" : "at \(settled) frames")") }
 
+    // 5c. A window's measured corner (Precise Corners): its drop is read straight from the profile,
+    //     interpolated between points, the same at both ends, and 0 past the corner.
+    var cw = win
+    cw.profile = [4, 2, 1]
+    let cornerOK = abs(cw.drop(0.5) - 4) < 0.01 && abs(cw.drop(1.0) - 3) < 0.01 && abs(cw.drop(2.5) - 1) < 0.01
+        && cw.drop(10) == 0 && abs(cw.drop(Float(cw.width) - 0.5) - 4) < 0.01
+    if !cornerOK { fail.append("corner: measured profile read wrong (\(cw.drop(0.5)), \(cw.drop(1.0)), \(cw.drop(2.5)), \(cw.drop(10)))") }
+
+    // 5d. Halfway along a corner's curve: for a circular corner of radius 20 it's at 45°, i.e. 20·(1 − sin 45°)
+    //     ≈ 5.86 pt from the side.
+    let circle = (0..<20).map { i -> Float in let e = 20 - (Float(i) + 0.5); return 20 - (400 - e * e).squareRoot() }
+    let half = Snowpack.along(circle, share: 0.5)
+    if abs(half - 5.86) > 0.6 { fail.append("corner: halfway along a 20 pt circle at \(half) pt, want ~5.86") }
+
     // 6. Slumping and sliding keep the snow (edges only move it to edgeLoss).
     let s6 = filled(100, 0)
     for i in 40..<60 { s6.h[i] = 9 }

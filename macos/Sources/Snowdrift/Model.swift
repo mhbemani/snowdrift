@@ -19,11 +19,25 @@ struct Surface {
     var maxHeight: Float
     var radius: Float = 0                        // rounded top corners: the edge curves down
     var continuous = false                       // Apple's continuous corner (windows) instead of a circle (the Dock)
+    /// The window's own corner, measured (CornerProbe): drop in pt at d = i + 0.5 pt from the side.
+    var profile: [Float]?
+    /// How far in from each side the snow starts (halfway along the corner's curve; `profile` is still
+    /// counted from the window's own side).
+    var cornerOffset: Float = 0
+    /// The whole window, when the snow covers only part of its top: what it hides behind it.
+    var body: CGRect?
+    /// The window's corner rounding for hiding what's behind it (≈ its corner's radius).
+    var bodyRadius: Float = 0
     var vx: Float = 0, vy: Float = 0             // window velocity (pt/s, smoothed by the tracker)
 
     /// How far the top edge has curved down at local x (0 in the flat middle).
     func drop(_ x: Float) -> Float {
-        let d = min(x, Float(width) - x)
+        let d = min(x, Float(width) - x) + cornerOffset
+        if let p = profile {                         // measured for this window
+            let t = max(0, d - 0.5), i = Int(t)
+            guard i < p.count else { return 0 }
+            return p[i] + ((i + 1 < p.count ? p[i + 1] : 0) - p[i]) * (t - Float(i))
+        }
         if continuous, radius > 0 {                  // the measured profile, scaled by the radius
             let t = max(0, d / radius * 16 - 0.5), i = Int(t), table = Physics.continuousCorner
             guard i < table.count - 1 else { return 0 }
@@ -66,6 +80,7 @@ final class Pile {
     var lift: Float = 0                          // how far above the window top the slab is
     // Sideways friction (see stepSideways):
     var us: Float = 0                            // the snow's own sideways speed
+    var riding = false                           // the system is moving its window: locked on until it stops
     var wvx: Float = 0                           // the window's sideways speed, smoothed
     var sliding = false                          // static friction broke; kinetic friction slows it
     var sideReady = false
@@ -173,7 +188,7 @@ final class Pile {
     /// `kineticFriction`·g, so a sudden start leaves it behind a little and a sudden stop lets it
     /// slide on. Replayed on measured window jitter: no slip; stop at 500 pt/s slides ~48 pt.
     func stepSideways(vx: Float, dt: Float) -> Float {
-        if !sideReady { wvx = vx; us = vx; sideReady = true }
+        if !sideReady { wvx = vx; us = vx; lastWvx = vx; sideReady = true }   // fresh: no slide or lean kick
         let before = wvx
         wvx += (vx - wvx) * min(1, dt / Physics.sideSmoothing)
         let accel = (wvx - before) / dt
@@ -205,6 +220,12 @@ final class Pile {
         let moving = abs(lean) > 0.02 || abs(leanV) > 0.2 || abs(squash) > 0.003 || abs(squashV) > 0.03
         if !moving { lean = 0; leanV = 0; squash = 0; squashV = 0 }
         return moving
+    }
+
+    /// Forget how the snow was moving: it rides its window and starts fresh from the window's next motion.
+    func resetMotion() {
+        contact = true; lift = 0; slabReady = false; sideReady = false; sliding = false
+        lean = 0; leanV = 0; squash = 0; squashV = 0
     }
 
     /// Apply the slide in whole columns; snow pushed past an end goes to `edgeLoss`.

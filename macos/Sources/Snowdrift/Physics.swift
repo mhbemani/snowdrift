@@ -53,4 +53,7 @@ enum Physics {
     /// The continuous corner's drop at distance d from a window's side, as a share of the radius, sampled
     /// at d = (i + 0.5)/16 radii (one measured pixel row each, for the 16 pt corner); 0 beyond 1.5 radii.
     static let continuousCorner: [Float] = [0.9988, 0.6312, 0.4950, 0.4050, 0.3325, 0.2719, 0.2175, 0.1713, 0.1363, 0.1094, 0.0850, 0.0625, 0.0563, 0.0462, 0.0369, 0.0294, 0.0219, 0.0175, 0.0138, 0.0106, 0.0081, 0.0056, 0.0031, 0.0013, 0.0000]
+
+    /// How much of a window corner's curve (by length, from the flat top toward the side) carries snow.
+    static let cornerSnowShare: Float = 2.0 / 3
 }
