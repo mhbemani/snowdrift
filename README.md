@@ -1,10 +1,19 @@
 # Snowdrift ❄️
 
+[![Build](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml/badge.svg)](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life. Now and then Santa flies over and parachutes a gift onto one of your windows; click it for a surprise.
 
 Built to run all day, so it is designed for the lowest possible CPU and memory use.
 
 > macOS 1.2.2 and Windows 1.1 are out: download from [Releases](../../releases).
+
+| | |
+|---|---|
+| ![Home: a live preview and quick controls](docs/images/window-home.png) | ![Appearance: snow colour, flake size, depth](docs/images/window-look.png) |
+| ![Santa & Gifts: visits and your collection](docs/images/window-santa.png) | ![Accuracy: the two optional permissions](docs/images/window-access.png) |
+
+*The Snowdrift window (on `main`, in the next release). Pictures made by the app itself: `--window-shots DIR`.*
 
 ## Status
 
@@ -98,6 +107,7 @@ cd macos && swift run -c release Snowdrift
 | `--auto-open S` | landed gifts open themselves after S seconds (and snowmen get pushed over 3 s later), for testing |
 | `--snapshots D` | save what the Santa visit draws (windows as plain boxes) as PNGs in folder D every 0.2 s |
 | `--open` | open the Snowdrift window at launch |
+| `--window-shots DIR` | save each section of the window as a PNG in DIR (the README pictures), then quit |
 | `--busy-at P` | count CPU or GPU at P% as busy (default 85), to see the busy notice |
 | `--pile-test F` | draw sample piles off-screen with the real shaders and save them 4× magnified as PNG `F` |
 | `--selftest` | check the physics invariants (snow conserved, jitter ignored, hops land back, plow stays local, slumping stops, ropes sag, reindeer out of step) and exit |
@@ -160,3 +170,7 @@ Windows: measured 0.5–1.2% of one CPU core and a 17 MB working set at 60 fps (
 macOS: Swift 6 · AppKit · Metal (runtime-compiled MSL) · Core Graphics window list · Swift Package Manager
 
 Windows: Rust · Direct3D 11 · DirectComposition · HLSL (runtime-compiled) · WinEvent hooks · DWM
+
+## License
+
+[MIT](LICENSE)

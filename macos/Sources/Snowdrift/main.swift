@@ -31,6 +31,7 @@ struct Options {
     var autoOpen: Double?
     var surprise: String?
     var snapshots: String?
+    var windowShots: String?
     var busyAt: Double?
     var fps = 60
     var leadFrames = 1.0
@@ -49,6 +50,7 @@ struct Options {
         autoOpen = value("--auto-open").map { min(600, max(0, $0)) }
         if let i = args.firstIndex(of: "--surprise"), i + 1 < args.count { surprise = args[i + 1] }
         if let i = args.firstIndex(of: "--snapshots"), i + 1 < args.count { snapshots = args[i + 1] }
+        if let i = args.firstIndex(of: "--window-shots"), i + 1 < args.count { windowShots = args[i + 1] }
         busyAt = value("--busy-at").map { min(100, max(0, $0)) }
         fps = Int(min(120, max(1, value("--fps") ?? 60)))
         leadFrames = min(5, max(0, value("--lead") ?? 1))
@@ -114,6 +116,7 @@ do {
 
 app.delegate = controller
 if options.openWindow { controller.reopen() }
+if let dir = options.windowShots { controller.windowShots(to: dir) }
 if let p = options.busyAt { controller.busyThreshold = p }
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }

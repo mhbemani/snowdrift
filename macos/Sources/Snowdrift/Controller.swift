@@ -440,6 +440,12 @@ final class Controller: NSObject {
     /// Opening Snowdrift again (Finder, Launchpad, Spotlight) while it runs shows its window.
     func reopen() { openWindow() }
 
+    /// `--window-shots DIR` (README pictures): every section of the window as a PNG, then quit.
+    func windowShots(to dir: String) {
+        openWindow()
+        appWindow?.shots(to: dir) { NSApp.terminate(nil) }
+    }
+
     var snowOn: Bool {
         get { !pauseReasons.contains(.off) }
         set { setPaused(.off, !newValue); buildMenu() }

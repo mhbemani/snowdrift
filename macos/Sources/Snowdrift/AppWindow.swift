@@ -43,6 +43,24 @@ final class AppWindow: NSObject {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// `--window-shots DIR`: each section of this window saved as a PNG (README pictures), drawn from
+    /// the window's own views (no permission needed; the desktop is never captured).
+    func shots(to dir: String, done: @escaping () -> Void) {
+        show()
+        Task { @MainActor in
+            defer { done() }
+            for p in Pane.allCases {
+                model.pane = p
+                try? await Task.sleep(for: .milliseconds(900))
+                guard let view = window?.contentView?.superview ?? window?.contentView,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let url = URL(fileURLWithPath: dir).appendingPathComponent("window-\(p.rawValue).png")
+                if (try? rep.representation(using: .png, properties: [:])?.write(to: url)) != nil { print("shots: \(url.path)") }
+            }
+        }
+    }
+
     /// Something changed (from the menu bar, a gift, the 2 s load reading): redraw.
     func refresh() { model.objectWillChange.send() }
 
@@ -359,6 +377,7 @@ private struct GiftCard: View {
                 .frame(width: 42, height: 42)
                 .background(Circle().fill(count > 0 ? Color(red: 0.78, green: 0.2, blue: 0.24) : Color.secondary.opacity(0.15)))
             Text(name).font(.caption.weight(.medium)).multilineTextAlignment(.center).lineLimit(2)
+                .frame(height: 30, alignment: .center).padding(.horizontal, 4)
             Text(count > 0 ? "found" : "not found yet").font(.caption2).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -425,11 +444,21 @@ private struct SnowPreview: View {
                                CGRect(x: size.width * 0.58, y: size.height * 0.6, width: size.width * 0.32, height: size.height * 0.6)]
                 for (i, w) in windows.enumerated() {
                     ctx.fill(Path(roundedRect: w, cornerRadius: 8), with: .color(Color(red: 0.23 + 0.04 * Double(i), green: 0.32 + 0.04 * Double(i), blue: 0.5 + 0.05 * Double(i))))
-                    let top = CGRect(x: w.minX + 6, y: w.minY - pile, width: w.width - 12, height: pile + 2)
-                    ctx.fill(Path(roundedRect: top, cornerRadius: pile / 2), with: .color(snow))
-                    if shading {
-                        ctx.fill(Path(CGRect(x: top.minX + pile / 2, y: w.minY - 1.5, width: top.width - pile, height: 1.5)), with: .color(.black.opacity(0.12)))
+                    // A lumpy mound: full height in the middle, thinning out over the corners.
+                    var mound = Path()
+                    let x0 = w.minX + 4, x1 = w.maxX - 4, steps = 48
+                    mound.move(to: CGPoint(x: x0, y: w.minY + 2))
+                    for k in 0...steps {
+                        let x = x0 + (x1 - x0) * Double(k) / Double(steps)
+                        let edge = min(1, min(x - x0, x1 - x) / 14)
+                        let lump = 0.8 + 0.2 * sin(x / 7 + Double(i) * 2) * sin(x / 17)
+                        mound.addLine(to: CGPoint(x: x, y: w.minY - pile * edge * lump))
                     }
+                    mound.addLine(to: CGPoint(x: x1, y: w.minY + 2))
+                    mound.closeSubpath()
+                    ctx.fill(mound, with: shading ? .linearGradient(Gradient(colors: [snow, snow.opacity(0.82)]),
+                                                                     startPoint: CGPoint(x: 0, y: w.minY - pile), endPoint: CGPoint(x: 0, y: w.minY + 2))
+                                                  : .color(snow))
                 }
                 guard snowing else { return }
                 let n = Int(40 * density)
