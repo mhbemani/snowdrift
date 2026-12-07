@@ -402,7 +402,7 @@ impl Snowpack {
     fn add_clump(&mut self, x: f32, y: f32, vx: f32, vy: f32, mass: f32, gk: f32) {
         if self.clumps.len() >= MAX_CLUMPS || !x.is_finite() || !y.is_finite() { return; }
         let reach = self.rng.range(LUMP_REACH_CM.0, LUMP_REACH_CM.1) * self.points_per_cm;
-        self.clumps.push(Clump { x, y, vx, vy, mass, size: if mass == 0.0 { 1.6 } else { (mass.sqrt() * 0.9).clamp(2.5, 8.0) }, gk,   // mass 0: powder fallen: 0.0, reach });
+        self.clumps.push(Clump { x, y, vx, vy, mass, size: if mass == 0.0 { 1.6 } else { (mass.sqrt() * 0.9).clamp(2.5, 8.0) }, gk, fallen: 0.0, reach });   // mass 0: powder
     }
 
     fn step_clumps(&mut self, dt: f32) {
