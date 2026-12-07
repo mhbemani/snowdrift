@@ -64,6 +64,7 @@ pub struct Pile {
     slab_y: f32, pub slab_v: f32,
     pub lift: f32,
     pub us: f32, wvx: f32, sliding: bool, side_ready: bool,
+    pub lean: f32, lean_v: f32, pub squash: f32, squash_v: f32, last_wvx: f32,   // wobble, drawing only
     pub packed: Vec<f32>,
     pub hill_start: i32,
     pub hill_layer: Vec<f32>,
@@ -77,7 +78,8 @@ impl Pile {
         Pile {
             h: vec![0.0; columns.max(1) as usize], awake: true, edge_loss: (0.0, 0.0), slide_offset: 0.0,
             contact: true, slab_ready: false, ghost_y: 0.0, ghost_v: 0.0, slab_y: 0.0, slab_v: 0.0, lift: 0.0,
-            us: 0.0, wvx: 0.0, sliding: false, side_ready: false, packed: Vec::new(),
+            us: 0.0, wvx: 0.0, sliding: false, side_ready: false, lean: 0.0, lean_v: 0.0, squash: 0.0, squash_v: 0.0, last_wvx: 0.0,
+            packed: Vec::new(),
             hill_start: 0, hill_layer: Vec::new(), seed: seed.max(1),
         }
     }
@@ -149,6 +151,7 @@ impl Pile {
         self.slab_v = (self.slab_v + SLAB_GRAVITY * dt).min(2000.0);
         self.slab_y += self.slab_v * dt;
         if self.slab_y >= yw {
+            self.squash_v -= (self.slab_v - vw).min(800.0) * SQUASH_GAIN;   // squashes on landing, then bounces
             self.contact = true; self.ghost_y = yw; self.ghost_v = vw; self.lift = 0.0;
             return Some(0.0);
         }
@@ -174,6 +177,25 @@ impl Pile {
         }
         self.us -= if rel > 0.0 { brake } else { -brake };
         (self.us - self.wvx) * dt
+    }
+
+    /// The wobble (see macOS `stepWobble`): the top leans back when the window speeds up, sloshes
+    /// forward when it slows down, and a landing squash bounces back. Drawing only. True while moving.
+    pub fn step_wobble(&mut self, dt: f32) -> bool {
+        self.lean_v -= (self.wvx - self.last_wvx) * LEAN_GAIN * LEAN_STIFFNESS.sqrt();
+        self.last_wvx = self.wvx;
+        self.lean_v += (-LEAN_STIFFNESS * self.lean - LEAN_DAMPING * self.lean_v) * dt;
+        self.lean = (self.lean + self.lean_v * dt).clamp(-LEAN_MAX, LEAN_MAX);
+        self.squash_v += (-SQUASH_STIFFNESS * self.squash - SQUASH_DAMPING * self.squash_v) * dt;
+        self.squash = (self.squash + self.squash_v * dt).clamp(-0.35, 0.3);
+        let moving = self.lean.abs() > 0.02 || self.lean_v.abs() > 0.2 || self.squash.abs() > 0.003 || self.squash_v.abs() > 0.03;
+        if !moving { self.lean = 0.0; self.lean_v = 0.0; self.squash = 0.0; self.squash_v = 0.0; }
+        moving
+    }
+
+    /// Fresh motion state, for snow put back on a window that returned from another desktop.
+    pub fn reset_motion(&mut self) {
+        self.contact = true; self.slab_ready = false; self.side_ready = false; self.lift = 0.0;
     }
 
     /// Apply the slide in whole columns; snow pushed past an end goes to `edge_loss`.
@@ -232,10 +254,16 @@ impl Pile {
         let max_peak = (HILL_HEIGHT * s.max_height).min(fits);
         let full = Pile::bell(max_peak).volume;
 
-        // 1. Take back the hill in front of the circle, exactly as laid.
+        // 1. Take back the hill in front of the circle, exactly as laid, if the circle still reaches
+        //    into the snow (a pointer that rose above it leaves the hill where it is).
         let lead = col(tx + dir as f32 * r) + dir;
+        let base0 = s.y - self.lift;
+        let touches = (col(tx - r)..=col(tx + r)).any(|c| {
+            let dx = sx + (c as f32 + 0.5) * COL_W - tx;
+            dx.abs() <= r && ty + (r * r - dx * dx).sqrt() > base0 + s.drop(c) - self.h[c as usize]
+        });
         let mut carried = 0.0f32;
-        if let Some((first, last)) = self.hill() {
+        if touches && let Some((first, last)) = self.hill() {
             let reach = 2 * (r / COL_W) as i32;
             let near = if dir > 0 { first <= lead + 2 && last >= lead - reach } else { last >= lead - 2 && first <= lead + reach };
             if near {

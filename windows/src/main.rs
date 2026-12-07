@@ -8,13 +8,14 @@
 //!   --log              print why snow leaves a window
 //!   --santa S          send Santa S seconds after start (otherwise he comes every 20–45 minutes)
 //!   --santa-every S    a visit every S seconds, for testing (only one sleigh flies at a time)
-//!   --surprise NAME    every gift brings this (snowman, blizzard, snowball, wish, encore)
+//!   --surprise NAME    every gift brings this (snowman, blizzard, snowball, wish, cane)
 //!   --surprise-cycle   gifts bring the surprises in turn
 //!   --auto-open S      landed gifts open themselves after S seconds (snowmen get pushed 3 s later)
 //!   --selftest         check the physics invariants (same scenarios as macOS) and exit
 //!   --render-test P    draw snow, then a Santa visit, off-screen; save BMPs (P, P-team, P-gift), exit
 //!   --track-test       move and minimize two test windows, print what the tracker sees, exit
 //!   --bench S          run the whole frame pipeline off-screen for S seconds, print CPU and memory
+//!   --busy-at P        count CPU at P% as busy (default 85), to see the busy notice in tests
 //! The last four work without a desktop (e.g. over SSH).
 
 mod atlas;
@@ -50,7 +51,7 @@ use snowpack::{FrameInput, Snowpack, TrackedWindow};
 struct Options {
     seconds: Option<f64>, fps: u32, lead: f32, snow_rate: f32, log: bool, santa: Option<f64>, santa_every: Option<f64>,
     surprise: Option<visit::Surprise>, surprise_cycle: bool, auto_open: Option<f64>,
-    selftest: bool, render_test: Option<String>, track_test: bool, bench: Option<f64>,
+    selftest: bool, render_test: Option<String>, track_test: bool, bench: Option<f64>, busy_at: f64,
 }
 
 impl Options {
@@ -70,6 +71,7 @@ impl Options {
             auto_open: num("--auto-open").map(|s| s.clamp(0.0, 600.0)),
             log: flag("--log"), selftest: flag("--selftest"), render_test: value("--render-test"), track_test: flag("--track-test"),
             bench: num("--bench").map(|s| s.clamp(1.0, 600.0)),
+            busy_at: num("--busy-at").map(|p| p.clamp(0.0, 100.0)).unwrap_or(85.0),
         }
     }
 }
@@ -91,8 +93,9 @@ fn build_scene(sp: &Snowpack, index: usize, items: &[visit::Item], scene: &mut S
         let offset = scene.heights.len() as u32;
         scene.heights.extend_from_slice(&p.h);
         scene.piles.push(PileDraw {
-            origin: [s.x - ox, s.y - oy - p.lift], col_w: physics::COL_W, depth: s.depth - 0.001, radius: s.radius,
-            start_x: 0.0, width: s.width, count: p.h.len() as u32, offset, pad: [0.0; 3],
+            // The slide's part of a column not applied yet is drawn too, so sliding snow glides.
+            origin: [s.x - ox + p.slide_offset, s.y - oy - p.lift], col_w: physics::COL_W, depth: s.depth - 0.001, radius: s.radius,
+            start_x: 0.0, width: s.width, count: p.h.len() as u32, offset, lean: p.lean, squash: p.squash, pad: 0.0,
         });
     }
     for c in &sp.clumps {
@@ -289,6 +292,35 @@ fn bench(seconds: f64, fps: u32, opts: &Options) -> Result<()> {
 
 /// Drops the pages only setup touched (driver init, shader compiler) from the working set: measured
 /// 47 → 16 MB steady with no CPU cost. Pages still in use come straight back.
+/// The whole PC's CPU (all cores) and Snowdrift's own (share of one core) since the last call, and
+/// its memory. One GetSystemTimes and one GetProcessTimes a poll.
+#[derive(Default)]
+struct LoadWatch { last: Option<(u64, u64, u64, f64)>, last_poll: f64, streak: u32, quiet_until: f64 }
+
+impl LoadWatch {
+    fn sample(&mut self) -> Option<(f64, f64, f64)> {
+        use windows::Win32::System::ProcessStatus::*;
+        let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let mut m = PROCESS_MEMORY_COUNTERS::default();
+        m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe {
+            GetSystemTimes(Some(&mut idle as *mut _), Some(&mut kernel as *mut _), Some(&mut user as *mut _)).ok()?;
+            GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).ok()?;
+            let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
+        }
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let cur = (ft(idle), ft(kernel) + ft(user), ft(k) + ft(u), wall);   // kernel time includes idle
+        let prev = self.last.replace(cur)?;
+        let (didle, dtotal, down, dwall) = (cur.0 - prev.0, cur.1.saturating_sub(prev.1), cur.2 - prev.2, cur.3 - prev.3);
+        if dtotal == 0 || dwall <= 0.0 { return None; }
+        let system = (dtotal - didle.min(dtotal)) as f64 / dtotal as f64 * 100.0;
+        let own = down as f64 / 1e7 / dwall * 100.0;
+        Some((system, own, m.WorkingSetSize as f64 / 1_048_576.0))
+    }
+}
+
 fn trim_memory() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
 
 fn pump() -> bool {
@@ -417,6 +449,7 @@ impl App {
             SendSanta => self.visit.send_now(Some(self.now + 1.0)),
             Hide => { self.settings.hide_from_sharing ^= true; for o in &self.overlays { o.set_hidden_from_capture(self.settings.hide_from_sharing); } }
             Login => settings::set_launch_at_login(!settings::launch_at_login()),
+            WarnBusy => self.settings.warn_busy ^= true,
             Quit => return false,
         }
         self.settings.save();
@@ -433,6 +466,7 @@ fn run(opts: &Options) -> Result<()> {
     let per_cm = monitors.first().map(desktop::dips_per_cm).unwrap_or(38.0);
     let mut snowpack = Snowpack::new(Vec::new(), opts.lead / opts.fps as f32, opts.snow_rate, per_cm);
     snowpack.debug_log = opts.log;
+    snowpack.window_exists = desktop::window_exists;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     let mut app = App { gpu: None, overlays: Vec::new(), layout: Vec::new(), scale: 1.0, snowpack, settings: Settings::load(), snow_on: true,
                         last_error: String::new(), visit: visit::Visit::new(seed), items: Vec::new(), gifts: Default::default(), now: 0.0 };
@@ -446,6 +480,7 @@ fn run(opts: &Options) -> Result<()> {
     let tray = tray::Tray::new()?;
     let mut tracker = desktop::Tracker::new();
     tracker.log = opts.log;
+    let mut cursor = desktop::CursorHider::new();
     if opts.log { desktop::dump_windows(app.scale); }
     if let Some(g) = &app.gpu { println!("{} screen(s) at {:.2}x, device: {}", app.overlays.len(), app.scale, if g.software { "software (WARP)" } else { "graphics card" }); }
 
@@ -455,6 +490,7 @@ fn run(opts: &Options) -> Result<()> {
     let start = Instant::now();
     let mut last = start;
     let (mut taskbar, mut full_screen, mut screensaver, mut saver, mut last_check) = (None, false, false, false, -10.0f64);
+    let mut load = LoadWatch::default();
     let mut scene = Scene::default();
     let mut paused = false;
     loop {
@@ -474,6 +510,22 @@ fn run(opts: &Options) -> Result<()> {
         let now = Instant::now();
         let t = (now - start).as_secs_f64();
         if let Some(limit) = opts.seconds { if t >= limit { return Ok(()); } }
+        if tray::Tray::notice_clicked() { return Ok(()); }                // "click here to quit Snowdrift"
+        // Every 2 s: five busy readings in a row (10 s) → a tray notice saying what Snowdrift uses,
+        // then quiet for 30 minutes. Not while the snow is paused (it then uses nothing).
+        if t - load.last_poll >= 2.0 {
+            load.last_poll = t;
+            if let Some((system, own, mb)) = load.sample() {
+                if opts.log { println!("load: CPU {system:.0}%; Snowdrift {own:.2}% of a core, {mb:.0} MB"); }
+                load.streak = if system >= opts.busy_at && !paused && app.settings.warn_busy { load.streak + 1 } else { 0 };
+                if load.streak >= 5 && t >= load.quiet_until {
+                    load.streak = 0;
+                    load.quiet_until = t + 30.0 * 60.0;
+                    tray.notify("Your PC is working hard", &format!(
+                        "CPU {system:.0}% for the last 10 seconds. Snowdrift itself uses about {own:.1}% of one CPU core and {mb:.0} MB. Click here to quit it."));
+                }
+            }
+        }
         let dt = (now - last).as_secs_f32().min(0.1);
         last = now;
 
@@ -487,17 +539,25 @@ fn run(opts: &Options) -> Result<()> {
             let layout: Vec<(RECT, f32)> = desktop::monitors().iter().map(|m| (m.rect, m.scale)).collect();
             if layout != app.layout || (app.overlays.is_empty() && !layout.is_empty()) { app.rebuild(); }
         }
+        if tray::Tray::menu_pending() { app.visit.end_cane(); cursor.set(false); }   // the menu's loop stops the frames
         if let Some(pick) = tray.poll(&app.settings, app.snow_on) { if !app.apply(pick) { return Ok(()); } }
 
         paused = !app.snow_on || app.overlays.is_empty() || screensaver
             || tray::LOCKED.load(Ordering::Relaxed) || tray::DISPLAY_OFF.load(Ordering::Relaxed);
-        if paused { app.gifts.update(&[], app.scale); continue; }          // no click targets while nothing shows
+        if paused {                                                        // no click targets while nothing shows
+            app.gifts.update(&[], app.scale);
+            app.visit.end_cane();                                          // and the real pointer back
+            cursor.set(false);
+            continue;
+        }
 
         let (mouse, down) = desktop::mouse(app.scale);
         let windows = tracker.poll(t, down, app.scale).to_vec();
         app.snowpack.frame(t, &FrameInput { windows: &windows, taskbar, full_screen_hint: full_screen, mouse });
         app.now = t;
+        app.visit.mouse_down = down;
         app.visit.frame(t, &mut app.snowpack, WIND[app.settings.wind].1);
+        cursor.set(app.visit.cane_active());                               // the candy cane stands in for the pointer
         if !app.visit.found.is_empty() {                                   // the collection
             for s in std::mem::take(&mut app.visit.found) { app.settings.found[s as usize] += 1; }
             app.settings.save();

@@ -30,7 +30,7 @@ pub struct Occ { pub r: [f32; 4], pub depth: f32, pub pad: [f32; 3] }
 #[derive(Clone, Copy, Default)]
 pub struct PileDraw {
     pub origin: [f32; 2], pub col_w: f32, pub depth: f32, pub radius: f32, pub start_x: f32, pub width: f32,
-    pub count: u32, pub offset: u32, pub pad: [f32; 3],
+    pub count: u32, pub offset: u32, pub lean: f32, pub squash: f32, pub pad: f32,   // lean, squash: the wobble
 }
 
 /// One sprite of Santa's visit (matches the HLSL `Sprite`, 64 bytes): centre, half size (negative x

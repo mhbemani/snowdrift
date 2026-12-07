@@ -13,10 +13,12 @@ pub struct Settings {
     pub snowfall: usize, pub wind: usize, pub hide_from_sharing: bool, pub santa: bool,
     /// The collection: how often each surprise came out of a gift (visit::SURPRISES order).
     pub found: [u32; 5],
+    /// Tell the user when the PC has been busy for 10 s and what Snowdrift uses.
+    pub warn_busy: bool,
 }
 
 impl Default for Settings {
-    fn default() -> Settings { Settings { snowfall: 1, wind: 1, hide_from_sharing: true, santa: true, found: [0; 5] } }
+    fn default() -> Settings { Settings { snowfall: 1, wind: 1, hide_from_sharing: true, santa: true, found: [0; 5], warn_busy: true } }
 }
 
 fn path() -> Option<PathBuf> { std::env::current_exe().ok().map(|p| p.with_file_name("snowdrift.ini")) }
@@ -33,6 +35,7 @@ impl Settings {
                 "wind" => if let Some(n) = n.filter(|n| *n < WIND.len()) { s.wind = n },
                 "hide_from_sharing" => if let Some(n) = n { s.hide_from_sharing = n != 0 },
                 "santa_visits" => if let Some(n) = n { s.santa = n != 0 },
+                "warn_when_busy" => if let Some(n) = n { s.warn_busy = n != 0 },
                 k => if let (Some(i), Some(n)) = (k.strip_prefix("found_").and_then(crate::visit::Surprise::parse), n) { s.found[i as usize] = n as u32 },
             }
         }
@@ -49,7 +52,7 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        let mut t = format!("snowfall={}\nwind={}\nhide_from_sharing={}\nsanta_visits={}\n", self.snowfall, self.wind, self.hide_from_sharing as u8, self.santa as u8);
+        let mut t = format!("snowfall={}\nwind={}\nhide_from_sharing={}\nsanta_visits={}\nwarn_when_busy={}\n", self.snowfall, self.wind, self.hide_from_sharing as u8, self.santa as u8, self.warn_busy as u8);
         for (s, n) in crate::visit::SURPRISES.iter().zip(self.found) { t += &format!("found_{}={n}\n", s.key()); }
         t
     }

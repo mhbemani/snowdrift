@@ -31,6 +31,14 @@ pub const MAX_THROW_CM: f32 = 10.0;
 pub const STATIC_FRICTION: f32 = 0.7;
 pub const KINETIC_FRICTION: f32 = 0.5;
 pub const SIDE_SMOOTHING: f32 = 0.08;
+// How a window's snow wobbles (drawing only), see macOS Physics.swift.
+pub const LEAN_GAIN: f32 = 0.018;
+pub const LEAN_STIFFNESS: f32 = 150.0;
+pub const LEAN_DAMPING: f32 = 9.0;
+pub const LEAN_MAX: f32 = 4.0;
+pub const SQUASH_GAIN: f32 = 0.007;
+pub const SQUASH_STIFFNESS: f32 = 220.0;
+pub const SQUASH_DAMPING: f32 = 11.0;
 
 // Mouse plow
 pub const PLOW_RADIUS: f32 = 10.0;

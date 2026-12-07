@@ -14,8 +14,9 @@ use crate::snowpack::Snowpack;
 /// Atlas order (atlas.rs RECTS).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Art {
-    Sleigh, Deer0, Deer1, Deer2, Parachute, Sparkle, Wave0, Wave1,
-    SnowBottom, SnowMid0, SnowMid1, SnowHead, Splat0, Splat1, Smear, Snowball, Throw0, Throw1, Star, Streak, Gift,
+    Sleigh, Deer0, Deer1, Deer2, Parachute, Sparkle,
+    SnowBottom, SnowMid0, SnowMid1, SnowHead, Splat0, Splat1, Smear, Snowball, Throw0, Throw1, Star, Streak,
+    Cane, Burst, Glitter0, Glitter1, Glitter2, Glitter3, Gift,
 }
 /// Wrappings per shape: ruby, frost, candy cane, starry night, kraft, pine (make.py).
 pub const WRAPPINGS: usize = 6;
@@ -56,12 +57,12 @@ pub enum Item {
 /// What opening a gift brings, rolled by weight (`--surprise-cycle`: in turn; `--surprise NAME`:
 /// always that one, for tests).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Surprise { Snowman, Blizzard, Snowball, Wish, Encore }
-pub const SURPRISES: [Surprise; 5] = [Surprise::Snowman, Surprise::Blizzard, Surprise::Snowball, Surprise::Wish, Surprise::Encore];
+pub enum Surprise { Snowman, Blizzard, Snowball, Wish, Cane }
+pub const SURPRISES: [Surprise; 5] = [Surprise::Snowman, Surprise::Blizzard, Surprise::Snowball, Surprise::Wish, Surprise::Cane];
 const SURPRISE_WEIGHTS: [f32; 5] = [30.0, 25.0, 25.0, 12.0, 8.0];
 impl Surprise {
-    pub fn key(self) -> &'static str { ["snowman", "blizzard", "snowball", "wish", "encore"][self as usize] }
-    pub fn name(self) -> &'static str { ["Round snowman", "Blizzard", "Snowball fight", "Wishing star", "Santa's encore"][self as usize] }
+    pub fn key(self) -> &'static str { ["snowman", "blizzard", "snowball", "wish", "cane"][self as usize] }
+    pub fn name(self) -> &'static str { ["Round snowman", "Blizzard", "Snowball fight", "Wishing star", "Magical candy cane"][self as usize] }
     pub fn parse(s: &str) -> Option<Surprise> { SURPRISES.iter().copied().find(|x| x.key() == s) }
 }
 
@@ -126,7 +127,6 @@ struct Flight {
     release: f32,                        // where the sack lets go: earlier by the gift's drift
     target: Option<SurfaceKey>,          // the window that gets the gift; None = the bottom
     dropped: bool, sag: [V2; 4],
-    encore: bool,                        // the rare surprise: a second pass, waving, no gift
 }
 
 /// A snowman out of a gift: three round balls on a window (riding it, falling if it goes) who waves
@@ -143,6 +143,34 @@ struct Throw { t0: f64, rect: Rect, base: V2, stand: (SurfaceKey, f32), hit: V2,
 /// Wishing star: the sky darkens, a star streaks across shedding glitter while "Make a wish" fades in.
 struct Glitter { p: V2, vel: V2, born: f64, life: f64, size: f32, phase: f32 }
 struct Wish { t0: f64, rect: Rect, from: V2, to: V2, glitter: Vec<Glitter>, last_shed: f64 }
+
+/// Magical candy cane: stands in for the pointer for 45 s (main.rs hides the real one). Its click point
+/// is on the stick, so where you click never moves. It leans with the pointer's speed, sheds glitter
+/// and real snow (which lands and piles up) as it moves, twinkles at rest, and taps on a click.
+struct Cane {
+    t0: f64, p: Option<V2>, v: V2,                 // the pointer and its smoothed speed (DIP/s)
+    lean: f32, lean_v: f32,
+    tap_at: f64, burst: Option<V2>,                // the last tap, where its hook hit
+    was_down: bool,                                // the click that opened the gift isn't a tap
+    shed: f32, snow_shed: f32, last_twinkle: f64,  // distance moved since the last glitter / snow
+}
+/// A piece of glitter the cane shed.
+struct Dust { p: V2, vel: V2, born: f64, life: f32, size: f32, spin: f32, art: usize }
+const CANE_TIME: f64 = 45.0;
+const CANE_UNIT: f32 = 0.48;                       // DIPs per SVG unit: 17 × 47 on screen
+const CANE_REST: f32 = -0.26;                      // radians: leaning left like a pointer (-15°)
+const CANE_HOT: V2 = v(30.0, 48.0);                // the click point in candy-cane.svg
+const CANE_CENTRE: V2 = v(20.0, 57.0);             // the image's centre (viewBox 2 8 36 98)
+const CANE_HEAD: V2 = v(20.0, 15.0);               // the top of the hook
+/// The tap: added to the cane's angle over 0.38 s (lift back, strike, bounce, back); the hook hits at 0.16 s.
+const TAP_KEYS: [(f32, f32); 6] = [(0.0, 0.0), (0.09, 0.47), (0.16, -0.82), (0.22, -0.61), (0.26, -0.70), (0.38, 0.0)];
+fn tap_angle(t: f32) -> f32 {
+    if t <= 0.0 || t >= TAP_KEYS[5].0 { return 0.0; }
+    let i = TAP_KEYS.iter().rposition(|k| k.0 <= t).unwrap_or(0);
+    let (a, b) = (TAP_KEYS[i], TAP_KEYS[i + 1]);
+    let k = (t - a.0) / (b.0 - a.0);
+    a.1 + (b.1 - a.1) * k * k * (3.0 - 2.0 * k)                  // smoothstep between keys
+}
 
 const SNOW_UNIT: f32 = 0.7;
 /// The snowman's balls, bottom to top (SVG units): art, image size, centre above the ground, radius,
@@ -208,7 +236,10 @@ pub struct Visit {
     pitches: Vec<Throw>,
     wish: Option<Wish>,
     blizzard_at: Option<f64>,
-    encore_next: bool,
+    cane: Option<Cane>,
+    dust: Vec<Dust>,
+    /// Set by main.rs each frame: the left mouse button is down (the cane's tap).
+    pub mouse_down: bool,
     opened: Vec<(Surprise, V2, SurfaceKey)>,   // waiting for the next frame (needs the snowpack)
     last_pointer: Option<V2>,
     turn: usize,
@@ -262,7 +293,7 @@ impl Visit {
         let rest = std::array::from_fn(|i| (point(ROPES[i].1, None) - point(ROPES[i].0, None)).len() * 1.05);
         Visit { flight: None, gifts: Vec::new(), sparks: Vec::new(), enabled: true, test_interval: None, window_chance: 0.4, next_at: None,
                 requested: false, last: 0.0, next_id: 1, now: 0.0, rest, rng: Rng::new(seed), snowmen: Vec::new(), pieces: Vec::new(),
-                pitches: Vec::new(), wish: None, blizzard_at: None, encore_next: false, opened: Vec::new(), last_pointer: None, turn: 0,
+                pitches: Vec::new(), wish: None, blizzard_at: None, cane: None, dust: Vec::new(), mouse_down: false, opened: Vec::new(), last_pointer: None, turn: 0,
                 cycle_surprises: false, forced_surprise: None, auto_open: None, found: Vec::new() }
     }
 
@@ -271,7 +302,7 @@ impl Visit {
 
     pub fn is_active(&self) -> bool {
         self.flight.is_some() || !self.gifts.is_empty() || !self.sparks.is_empty() || !self.snowmen.is_empty() || !self.pieces.is_empty()
-            || !self.pitches.is_empty() || self.wish.is_some() || self.blizzard_at.is_some()
+            || !self.pitches.is_empty() || self.wish.is_some() || self.blizzard_at.is_some() || self.cane.is_some() || !self.dust.is_empty()
     }
 
     /// The blizzard surprise, 0...1: fades in over 2 s, out over the last 4. The renderer adds heavy,
@@ -305,6 +336,7 @@ impl Visit {
         self.step_pieces(dt, sp);
         self.step_throws(sp);
         self.step_wish(dt);
+        self.step_cane(dt, sp);
         if self.blizzard_at.is_some_and(|t0| now - t0 > BLIZZARD_TIME) { self.blizzard_at = None; }
         self.sparks.retain(|s| now - s.t0 <= 0.8);
         for s in &mut self.sparks { s.vel.y += 300.0 * dt; s.p = s.p + s.vel * dt; }
@@ -317,14 +349,6 @@ impl Visit {
         if sp.screens.is_empty() { return false; }
         let si = ((self.rng.next() * sp.screens.len() as f32) as usize).min(sp.screens.len() - 1);
         let s = sp.screens[si].frame;
-        if self.encore_next {                                              // a second pass, waving: no gift
-            self.encore_next = false;
-            let dir = if self.rng.next() < 0.5 { 1.0 } else { -1.0 };
-            let y0 = self.rng.range(s.y + 20.0, (s.y + s.h / 4.0).max(s.y + 21.0));
-            self.flight = Some(Flight { t0: self.now, screen: si, y0, x0: if dir > 0.0 { s.x - 320.0 } else { s.max_x() + 320.0 }, dir,
-                                        drop_x: 0.0, release: 0.0, target: None, dropped: true, sag: [V2::default(); 4], encore: true });
-            return true;
-        }
         let min_y = s.y + 20.0;
         let max_y = (s.y + s.h / 3.0 - SLEIGH_TL.y - SLEIGH_SIZE.y).max(min_y);
         let mut y0 = self.rng.range(min_y, max_y);
@@ -375,7 +399,7 @@ impl Visit {
                      spans.iter().map(|(a, b)| format!("{}–{}", *a as i32, *b as i32)).collect::<Vec<_>>());
         }
         self.flight = Some(Flight { t0: self.now, screen: si, y0, x0, dir, drop_x, release: drop_x - drift,
-                                    target: target.map(|t| t.key), dropped: false, sag: [V2::default(); 4], encore: false });
+                                    target: target.map(|t| t.key), dropped: false, sag: [V2::default(); 4] });
         true
     }
 
@@ -544,7 +568,8 @@ impl Visit {
                 let to = v(r.x + r.w / 2.0 + dir * r.w * 0.32, y0 + r.h * 0.22);
                 self.wish = Some(Wish { t0: now, rect: r, from, to, glitter: Vec::new(), last_shed: 0.0 });
             },
-            Surprise::Encore => { self.encore_next = true; self.send_now(Some(now + 2.0)); }
+            Surprise::Cane => self.cane = Some(Cane { t0: now, p: None, v: V2::default(), lean: CANE_REST, lean_v: 0.0, tap_at: -10.0, burst: None,
+                                                      was_down: true, shed: 0.0, snow_shed: 0.0, last_twinkle: 0.0 }),
         }
     }
 
@@ -756,6 +781,95 @@ impl Visit {
         self.pieces = pieces;
     }
 
+    // MARK: Magical candy cane
+
+    /// True while the candy cane stands in for the pointer (main.rs hides the real one meanwhile).
+    pub fn cane_active(&self) -> bool { self.cane.is_some() }
+    /// Ends the cane early (the snow paused, or the tray menu opens): the real pointer comes back.
+    pub fn end_cane(&mut self) { self.cane = None; }
+
+    fn cane_angle(&self, c: &Cane) -> f32 { c.lean + tap_angle((self.now - c.tap_at) as f32) }
+    fn cane_point(&self, c: &Cane, p: V2, art: V2) -> V2 { p + rotate((art - CANE_HOT) * CANE_UNIT, self.cane_angle(c)) }
+
+    fn shed_dust(&mut self, p: V2, vel: V2, life: (f32, f32)) {
+        if self.dust.len() >= 150 { return; }
+        let r = &mut self.rng;
+        let art = Art::Glitter0 as usize + ((r.next() * 4.0) as usize).min(3);
+        self.dust.push(Dust { p, vel, born: self.now, life: r.range(life.0, life.1), size: r.range(4.0, 8.0), spin: r.range(-4.0, 4.0), art });
+    }
+
+    fn step_cane(&mut self, dt: f32, sp: &mut Snowpack) {
+        let now = self.now;
+        self.dust.retain(|d| ((now - d.born) as f32) <= d.life);
+        for d in &mut self.dust { d.vel.y += 40.0 * dt; d.vel = d.vel * (1.0 - (1.5 * dt).min(1.0)); d.p = d.p + d.vel * dt; }
+        let Some(mut c) = self.cane.take() else { return };
+        if now - c.t0 > CANE_TIME { return; }
+        if let Some((x, y)) = sp.pointer() {
+            let m = v(x, y);
+            let (moved, raw) = match c.p { Some(p) => ((m - p).len(), (m - p) * (1.0 / dt.max(0.001))), None => (0.0, V2::default()) };
+            c.v = c.v + (raw - c.v) * (12.0 * dt).min(1.0);
+            c.p = Some(m);
+            // Leans back from the way it moves, on a spring, so it swings a little and settles.
+            let target = CANE_REST - (c.v.x * 0.0005).clamp(-0.35, 0.35);
+            c.lean_v += (120.0 * (target - c.lean) - 12.0 * c.lean_v) * dt;
+            c.lean += c.lean_v * dt;
+            // Moving: glitter from the hook every 9 DIPs, a pinch of real snow every 40.
+            let head = self.cane_point(&c, m, CANE_HEAD);
+            c.shed += moved;
+            c.snow_shed += moved;
+            while c.shed > 9.0 {
+                c.shed -= 9.0;
+                let (jx, jy, vx, vy) = (self.rng.range(-3.0, 3.0), self.rng.range(-3.0, 3.0), self.rng.range(-25.0, 25.0), self.rng.range(-20.0, 20.0));
+                self.shed_dust(head + v(jx, jy), c.v * -0.08 + v(vx, vy), (0.5, 1.1));
+            }
+            if c.snow_shed > 40.0 {
+                c.snow_shed = 0.0;
+                sp.sprinkle(head.x, head.y, -c.v.x * 0.05, -20.0, 5.0);
+            }
+            // At rest: now and then a twinkle by the hook.
+            if c.v.len() < 20.0 && now - c.last_twinkle > 0.7 {
+                c.last_twinkle = now;
+                let (jx, jy) = (self.rng.range(-7.0, 7.0), self.rng.range(-7.0, 7.0));
+                self.shed_dust(head + v(jx, jy), V2::default(), (0.6, 0.9));
+            }
+        }
+        // A click: tap. The hook hits at 0.16 s: a burst, glitter and a puff of snow there.
+        if self.mouse_down && !c.was_down { c.tap_at = now; c.burst = None; }
+        c.was_down = self.mouse_down;
+        if let Some(p) = c.p && c.burst.is_none() && now - c.tap_at >= 0.16 && now - c.tap_at < 1.0 {
+            let head = self.cane_point(&c, p, CANE_HEAD);
+            c.burst = Some(head);
+            for k in 0..10 {
+                let a = k as f32 / 10.0 * std::f32::consts::TAU;
+                let speed = self.rng.range(60.0, 120.0);
+                self.shed_dust(head, v(a.cos(), a.sin()) * speed, (0.5, 1.1));
+            }
+            sp.burst(head.x, head.y, 40.0, 0.3);
+        }
+        self.cane = Some(c);
+    }
+
+    fn cane_items(&self, out: &mut Vec<Item>) {
+        for d in &self.dust {
+            let age = (self.now - d.born) as f32;
+            let k = age / d.life;
+            out.push(Item::Sprite(Sprite { angle: d.spin * age, alpha: (k * 8.0).min((1.0 - k) * 2.0).clamp(0.0, 1.0), ..sprite(d.art, d.p, d.size, d.size) }));
+        }
+        let Some(c) = &self.cane else { return };
+        let Some(p) = c.p else { return };
+        let t = (self.now - c.t0) as f32;
+        let alpha = (t / 0.3).min((CANE_TIME as f32 - t) / 0.5).clamp(0.0, 1.0);
+        let centre = self.cane_point(c, p, CANE_CENTRE);
+        out.push(Item::Sprite(Sprite { angle: self.cane_angle(c), alpha, ..sprite(Art::Cane as usize, centre, 36.0 * CANE_UNIT, 98.0 * CANE_UNIT) }));
+        if let Some(b) = c.burst {
+            let k = (self.now - c.tap_at - 0.16) as f32 / 0.3;
+            if k < 1.0 {
+                let size = 24.0 * (0.6 + 0.6 * k);
+                out.push(Item::Sprite(Sprite { alpha: 1.0 - k * k, ..sprite(Art::Burst as usize, b, size, size) }));
+            }
+        }
+    }
+
     // MARK: What to draw
 
     /// Everything to draw this frame, back to front.
@@ -767,8 +881,7 @@ impl Visit {
             let t = (now - f.t0) as f32;
             let (sc, sa) = pose(-1, Some(t));
             let sleigh = Self::to_global(f, sc, t);
-            let art = if !f.encore { Art::Sleigh } else if (t * 3.0) as i32 % 2 == 0 { Art::Wave0 } else { Art::Wave1 };
-            out.push(Item::Sprite(Sprite { angle: f.dir * sa, ..sprite(art as usize, sleigh, f.dir * SLEIGH_SIZE.x, SLEIGH_SIZE.y) }));
+            out.push(Item::Sprite(Sprite { angle: f.dir * sa, ..sprite(Art::Sleigh as usize, sleigh, f.dir * SLEIGH_SIZE.x, SLEIGH_SIZE.y) }));
             for far in [true, false] {
                 for (i, r) in ROPES.iter().enumerate() {
                     if (r.1 == 0 || r.1 == 1) != far { continue; }
@@ -840,6 +953,7 @@ impl Visit {
             out.push(Item::Sprite(Sprite { angle: p.angle, ..sprite(p.art, p.p + rotate(p.offset, p.angle), p.size.x, p.size.y) }));
         }
         self.wish_items(out);
+        self.cane_items(out);
         for s in &self.sparks {
             let k = ((now - s.t0) / 0.8) as f32;
             let size = 24.0 * GIFT_UNIT * (1.0 - k) * 0.9;

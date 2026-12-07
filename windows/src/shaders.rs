@@ -5,7 +5,7 @@ pub const HLSL: &str = r#"
 cbuffer Uniforms : register(b0) { float2 viewSize; float time; float wind; float dt; float uFade; float2 pad0; };
 // maps[0..511]: top of the first surface below (landing flakes stop); maps[512..1023]: ground top.
 cbuffer Maps : register(b1) { float4 maps4[256]; };
-cbuffer Pile : register(b2) { float2 pOrigin; float pColW; float pDepth; float pRadius; float pStartX; float pWidth; uint pCount; uint pOffset; float3 pad1; };
+cbuffer Pile : register(b2) { float2 pOrigin; float pColW; float pDepth; float pRadius; float pStartX; float pWidth; uint pCount; uint pOffset; float pLean; float pSquash; float pad1; };
 
 struct Flake { float y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands; };
 struct Occ { float4 r; float depth; float3 pad; };
@@ -78,24 +78,44 @@ float4 occVS(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
 }
 float4 occPS() : SV_Target { return float4(0, 0, 0, 0); }
 
-// Piles: one quad per column, its top sloped to the next column (smooth); the base follows
-// rounded window corners.
-struct POut { float4 pos : SV_Position; float v : V; };
+// Piles (see macOS Shaders.swift): one quad per column; the top is the heights smoothed over 7
+// columns, reaching 2 pt above so the edge fades over one pixel; shaded like soft snow (cool edge
+// line, bright rim, light from the upper left, bluer deeper down, a contact shadow); the wobble leans
+// the top sideways and squashes it. Premultiplied output.
+struct POut { float4 pos : SV_Position; float up : UP; float top : TOP; float slope : SLOPE; };
+float smoothH(int i) {
+    static const float w[7] = { 1, 6, 15, 20, 15, 6, 1 };
+    float s = 0;
+    for (int k = 0; k < 7; k++) s += w[k] * heights[pOffset + clamp(i + k - 3, 0, (int)pCount - 1)];
+    return s / 64.0;
+}
 POut pileVS(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     uint right = vid & 1, top = vid >> 1;
-    float hx = heights[pOffset + min(iid + right, pCount - 1)];
-    float lx = pStartX + (float)(iid + right) * pColW;
+    int c = (int)(iid + right);
+    float hs = smoothH(c) * (1.0 + pSquash);
+    float lx = pStartX + (float)c * pColW;
     float d = min(lx, pWidth - lx), base = 0.0;
     if (d < pRadius) { float e = pRadius - max(d, 0.0); base = pRadius - sqrt(pRadius * pRadius - e * e); }
-    float2 p = float2(pOrigin.x + (float)(iid + right) * pColW, pOrigin.y + base - (float)top * hx);
+    float up = top == 1 ? hs + 2.0 : 0.0;
+    float2 p = float2(pOrigin.x + (float)c * pColW + pLean * min(up, 10.0) / 10.0, pOrigin.y + base - up);
     POut o;
     o.pos = toNDC(p);
     o.pos.z = pDepth;
-    o.v = (float)top;
+    o.up = up;
+    o.top = hs;
+    o.slope = (smoothH(c + 1) - smoothH(c - 1)) * (1.0 + pSquash) / (2.0 * pColW);
     return o;
 }
 float4 pilePS(POut i) : SV_Target {
-    return float4(lerp(float3(0.784, 0.827, 0.902), float3(0.984, 0.988, 1.0), i.v), 1.0);
+    float d = i.top - i.up;
+    float alpha = saturate(d / max(fwidth(d), 0.35) + 0.5);
+    if (alpha <= 0.0) discard;
+    float3 col = lerp(float3(0.995, 0.997, 1.0), float3(0.80, 0.85, 0.93), saturate((d - 1.5) / 7.0));
+    float3 n = normalize(float3(-i.slope, 1.0, 0.0));
+    col *= 0.93 + 0.07 * dot(n, normalize(float3(-0.6, 1.0, 0.0)));
+    col = lerp(col, float3(0.86, 0.90, 0.96), saturate(1.0 - d) * 0.8);
+    col = lerp(col, float3(0.70, 0.76, 0.86), saturate(1.0 - i.up / 1.6) * 0.6 * saturate(i.top / 2.0));
+    return float4(col * alpha, alpha);
 }
 
 // Santa's visit: textured quads from the sprite atlas (premultiplied), each with a centre, half

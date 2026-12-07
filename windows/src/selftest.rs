@@ -42,6 +42,13 @@ pub fn run(snowpack: &mut Snowpack) -> Vec<String> {
     let mut diag = filled(100, 8.0);
     let _ = diag.plow(&win, 110.0, 300.0, 200.0, 497.0);
     if diag.h[0..30].iter().any(|v| *v != 8.0) { fail.push("plow: cut snow where the pointer was above it".into()); }
+    // 2b. A pointer that rises out of the snow while still moving sideways leaves the hill behind.
+    let mut rise = filled(100, 8.0);
+    let mut rx = 130.0;
+    for _ in 0..8 { let _ = rise.plow(&win, rx, 497.0, rx + 4.0, 497.0); rx += 4.0; }
+    let laid = rise.h.clone();
+    let _ = rise.plow(&win, rx, 474.0, rx + 4.0, 470.0);
+    if rise.h != laid { fail.push("plow: moved snow the pointer no longer touched".into()); }
 
     // 3. Keep pushing: the hill never grows past its limit, snow is kept.
     let mut long = filled(100, 8.0);
@@ -104,6 +111,26 @@ pub fn run(snowpack: &mut Snowpack) -> Vec<String> {
     for _ in 0..80 { slid += stop.step_sideways(0.0, 1.0 / 60.0); }
     if !(20.0..=120.0).contains(&slid) { fail.push(format!("sideways: sudden stop at 500/s slid {slid}")); }
 
+    // 5b. Wobble on measured jitter (same as macOS): a start at ~400/s leans the snow back 1.5–4,
+    //     steady jitter sways it < 0.6, a stop sloshes it forward, and it sleeps within 1.5 s.
+    let mut wob = Pile::new(10, 7);
+    for _ in 0..30 { wob.step_sideways(0.0, 1.0 / 60.0); wob.step_wobble(1.0 / 60.0); }
+    let (mut back, mut sway, mut forward, mut settled) = (0.0f32, 0.0f32, 0.0f32, -1i32);
+    for k in 0..120 {
+        wob.step_sideways(jitter[k % jitter.len()], 1.0 / 60.0); wob.step_wobble(1.0 / 60.0);
+        back = back.min(wob.lean);
+        if k >= 60 { sway = sway.max(wob.lean.abs()); }
+    }
+    for k in 0..120 {
+        wob.step_sideways(0.0, 1.0 / 60.0);
+        forward = forward.max(wob.lean);
+        if !wob.step_wobble(1.0 / 60.0) && settled < 0 { settled = k; }
+    }
+    if back > -1.5 || back < -LEAN_MAX - 0.01 { fail.push(format!("wobble: start leaned {back} (want -1.5..-{LEAN_MAX})")); }
+    if sway > 0.6 { fail.push(format!("wobble: jitter swayed the snow {sway}")); }
+    if forward < 1.0 { fail.push(format!("wobble: a stop didn't slosh it forward ({forward})")); }
+    if !(0..=90).contains(&settled) { fail.push(format!("wobble: still moving ({settled})")); }
+
     // 6. Slumping and sliding keep the snow; slumping stops by itself, keeps steeper (sticky)
     //    spots, and never leaves a step steeper than the stickiest allows.
     let mut s6 = filled(100, 0.0);
@@ -156,7 +183,7 @@ pub fn run(snowpack: &mut Snowpack) -> Vec<String> {
 
     // 9. Settings file: round trip; bad or unknown values fall back to the defaults.
     use crate::settings::Settings;
-    let s = Settings { snowfall: 2, wind: 0, hide_from_sharing: false, santa: false, found: [3, 0, 1, 0, 7] };
+    let s = Settings { snowfall: 2, wind: 0, hide_from_sharing: false, santa: false, found: [3, 0, 1, 0, 7], warn_busy: false };
     if Settings::parse(&s.to_text()) != s { fail.push("settings: round trip changed them".into()); }
     if Settings::parse("snowfall=9\nwind=-1\njunk\n") != Settings::default() { fail.push("settings: bad values not ignored".into()); }
 

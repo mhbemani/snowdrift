@@ -17,13 +17,14 @@ pub static LOCKED: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
 static MENU_WANTED: AtomicBool = AtomicBool::new(false);
 static ICON_LOST: AtomicBool = AtomicBool::new(false);
+static NOTICE_CLICKED: AtomicBool = AtomicBool::new(false);
 
 const WM_TRAY: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;     // NINF_KEY: Enter on the focused icon
 const ICON_ID: u32 = 1;
 
 /// What the user picked in the menu.
-pub enum Pick { Snow, Snowfall(usize), Wind(usize), Clear, Santa, SendSanta, Hide, Login, Quit }
+pub enum Pick { Snow, Snowfall(usize), Wind(usize), Clear, Santa, SendSanta, Hide, Login, WarnBusy, Quit }
 const ID_FOUND: u32 = 40;         // + index (greyed rows: the collection)
 
 const ID_SNOW: u32 = 1;
@@ -33,6 +34,7 @@ const ID_CLEAR: u32 = 30;
 const ID_SANTA: u32 = 33;
 const ID_SEND_SANTA: u32 = 34;
 const ID_HIDE: u32 = 31;
+const ID_WARN: u32 = 36;
 const ID_LOGIN: u32 = 32;
 const ID_QUIT: u32 = 99;
 
@@ -42,6 +44,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TRAY => {
             let event = (lp.0 & 0xffff) as u32;
             if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT { MENU_WANTED.store(true, Ordering::Relaxed); }
+            if event == NIN_BALLOONUSERCLICK { NOTICE_CLICKED.store(true, Ordering::Relaxed); }
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
@@ -101,10 +104,26 @@ impl Tray {
         d
     }
 
+    /// A tray notification (Windows shows it without taking focus). A click on it is reported by
+    /// `notice_clicked`.
+    pub fn notify(&self, title: &str, text: &str) {
+        let mut d = self.data();
+        d.uFlags = NIF_INFO;
+        for (dst, src) in d.szInfoTitle.iter_mut().zip(title.encode_utf16().take(63)) { *dst = src; }
+        for (dst, src) in d.szInfo.iter_mut().zip(text.encode_utf16().take(255)) { *dst = src; }
+        d.dwInfoFlags = NIIF_INFO;
+        unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &d); }
+    }
+
+    pub fn notice_clicked() -> bool { NOTICE_CLICKED.swap(false, Ordering::Relaxed) }
+
     fn add_icon(&self) {
         let d = self.data();
         unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &d); let _ = Shell_NotifyIconW(NIM_SETVERSION, &d); }
     }
+
+    /// The menu was asked for and will open at the next `poll` (its modal loop stops the frames).
+    pub fn menu_pending() -> bool { MENU_WANTED.load(Ordering::Relaxed) }
 
     /// Call each tick: re-adds the icon after an Explorer restart; shows the menu if it was clicked.
     pub fn poll(&self, settings: &Settings, snow_on: bool) -> Option<Pick> {
@@ -145,6 +164,7 @@ impl Tray {
             }
             let title: Vec<u16> = format!("Gifts Opened: {}", s.found.iter().sum::<u32>()).encode_utf16().chain(Some(0)).collect();
             let _ = AppendMenuW(m, MF_POPUP, found.0 as usize, PCWSTR(title.as_ptr()));
+            add(m, ID_WARN, "Warn When PC Is Busy", s.warn_busy);
             add(m, ID_HIDE, "Hide from Screen Sharing", s.hide_from_sharing);
             add(m, ID_LOGIN, "Launch at Login", crate::settings::launch_at_login());
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -164,6 +184,7 @@ impl Tray {
                 ID_SEND_SANTA => Some(Pick::SendSanta),
                 ID_HIDE => Some(Pick::Hide),
                 ID_LOGIN => Some(Pick::Login),
+                ID_WARN => Some(Pick::WarnBusy),
                 ID_QUIT => Some(Pick::Quit),
                 i if (ID_SNOWFALL..ID_SNOWFALL + SNOWFALL.len() as u32).contains(&i) => Some(Pick::Snowfall((i - ID_SNOWFALL) as usize)),
                 i if (ID_WIND..ID_WIND + WIND.len() as u32).contains(&i) => Some(Pick::Wind((i - ID_WIND) as usize)),

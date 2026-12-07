@@ -91,6 +91,37 @@ pub fn mouse(scale: f32) -> ((f32, f32), bool) {
     ((p.x as f32 / scale, p.y as f32 / scale), down)
 }
 
+/// Hides the real pointer while the candy cane stands in for it, with the Magnification API's
+/// MagShowSystemCursor: documented, Windows 8+, no special rights (only the input transform needs
+/// UIAccess). It isn't reference-counted: the last call wins. Shown again when the cane ends, the
+/// snow pauses, the tray menu opens, on quit, and at every start (backstop in case an earlier run was
+/// killed mid-cane; Windows reportedly restores it then anyway, still to be checked on a real machine).
+pub struct CursorHider { ready: bool, hidden: bool }
+
+impl CursorHider {
+    pub fn new() -> CursorHider {
+        use windows::Win32::UI::Magnification::*;
+        let ready = unsafe { MagInitialize() }.as_bool();
+        if ready { unsafe { let _ = MagShowSystemCursor(true); } }
+        CursorHider { ready, hidden: false }
+    }
+
+    pub fn set(&mut self, hide: bool) {
+        use windows::Win32::UI::Magnification::MagShowSystemCursor;
+        if self.ready && hide != self.hidden && unsafe { MagShowSystemCursor(!hide) }.as_bool() { self.hidden = hide; }
+    }
+}
+
+impl Drop for CursorHider {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Magnification::*;
+        if self.ready { unsafe { let _ = MagShowSystemCursor(true); let _ = MagUninitialize(); } }
+    }
+}
+
+/// Whether a window still exists (on another virtual desktop or minimized counts), for keeping its snow.
+pub fn window_exists(id: isize) -> bool { unsafe { IsWindow(HWND(id as *mut _)).as_bool() } }
+
 // MARK: Windows
 
 /// Set by the event hook whenever a window moves, appears, hides, minimizes or changes order.
