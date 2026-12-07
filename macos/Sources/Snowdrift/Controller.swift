@@ -74,8 +74,6 @@ final class Controller: NSObject {
     private let dockNotice = PermissionNotice()
     private let cornerNotice = PermissionNotice()
     private let corners = CornerProbe()
-    private weak var preciseDockItem: NSMenuItem?
-    private weak var preciseCornersItem: NSMenuItem?
     /// The user chose Allow for Precise Corners (a later loss of the permission is worth one more ask).
     private var cornersWanted: Bool {
         get { defaults.bool(forKey: "cornersWanted") }
@@ -87,6 +85,39 @@ final class Controller: NSObject {
         set { defaults.set(newValue, forKey: "dockAccessWanted") }
     }
     private var busyStreak = 0
+    /// The last load reading (every 2 s), for the app window.
+    private(set) var lastLoad: LoadWatch.Sample?
+    private var appWindow: AppWindow?
+
+    // Appearance and where snow settles (the app window). 0/1/2 = small/medium/large, thin/medium/deep,
+    // rarely/sometimes/often.
+    static let snowColors: [(name: String, rgb: SIMD3<Float>)] = [("Pure white", [1, 1, 1]), ("Moonlight", [0.86, 0.91, 1]),
+                                                                ("Lilac", [0.92, 0.88, 1]), ("Warm", [1, 0.96, 0.88])]
+    private func int(_ key: String, _ fallback: Int) -> Int { defaults.object(forKey: key) as? Int ?? fallback }
+    private func bool(_ key: String) -> Bool { defaults.object(forKey: key) as? Bool ?? true }
+    var snowColor: Int { get { int("snowColor", 0) } set { defaults.set(newValue, forKey: "snowColor"); applySettings() } }
+    var flakeSize: Int { get { int("flakeSize", 1) } set { defaults.set(newValue, forKey: "flakeSize"); applySettings() } }
+    var pileDepth: Int { get { int("pileDepth", 1) } set { defaults.set(newValue, forKey: "pileDepth"); applySettings() } }
+    var santaOften: Int { get { int("santaOften", 1) } set { defaults.set(newValue, forKey: "santaOften"); applySettings() } }
+    var shading: Bool { get { bool("shading") } set { defaults.set(newValue, forKey: "shading"); applySettings() } }
+    var wobble: Bool { get { bool("wobble") } set { defaults.set(newValue, forKey: "wobble"); applySettings() } }
+    var onWindows: Bool { get { bool("onWindows") } set { defaults.set(newValue, forKey: "onWindows"); applySettings() } }
+    var onDock: Bool { get { bool("onDock") } set { defaults.set(newValue, forKey: "onDock"); applySettings() } }
+    /// The ❄ in the menu bar (on by default). Off: opening Snowdrift again brings up its window.
+    var showInMenuBar: Bool { get { bool("showInMenuBar") } set { defaults.set(newValue, forKey: "showInMenuBar"); buildMenu() } }
+    var onGround: Bool { get { bool("onGround") } set { defaults.set(newValue, forKey: "onGround"); applySettings() } }
+
+    /// Puts the settings above into the snow, the renderers and Santa's schedule.
+    private func applySettings() {
+        let rgb = Self.snowColors[min(max(snowColor, 0), Self.snowColors.count - 1)].rgb
+        let scale: Float = [0.7, 1, 1.5][min(max(flakeSize, 0), 2)]
+        for o in overlays { o.renderer.setLook(tint: rgb, flakeScale: scale, shading: shading) }
+        snowpack.depthScale = [0.5, 1, 1.6][min(max(pileDepth, 0), 2)]
+        snowpack.wobble = wobble
+        if snowpack.settle != (onWindows, onDock, onGround) { snowpack.setSettle(windows: onWindows, dock: onDock, ground: onGround) }
+        visit.spacing = [2, 1, 0.5][min(max(santaOften, 0), 2)]
+        appWindow?.refresh()
+    }
     private var busyQuietUntil: CFTimeInterval = 0
     /// CPU or GPU % that counts as busy (`--busy-at P` lowers it to see the notice in tests).
     var busyThreshold: Double = 85
@@ -185,6 +216,8 @@ final class Controller: NSObject {
     /// while the snow is paused (Snowdrift then uses nothing to free).
     private func checkLoad() {
         guard let s = load.sample() else { return }
+        lastLoad = s
+        appWindow?.refresh()
         if snowpack.debugLog {
             print(String(format: "load: CPU %.0f%%, GPU %@; Snowdrift %.2f%% of a core, GPU %.2f%%, %.0f MB",
                          s.systemCPU, s.systemGPU.map { String(format: "%.0f%%", $0) } ?? "?", s.ownCPU, s.ownGPU, s.ownMB))
@@ -211,6 +244,7 @@ final class Controller: NSObject {
             overlays.append(try makeOverlay(on: screen, index: i))
         }
         applyPause()
+        applySettings()            // new renderers get the look
     }
 
     private func makeOverlay(on screen: NSScreen, index: Int) throws -> (NSPanel, MTKView, SnowRenderer) {
@@ -374,54 +408,22 @@ final class Controller: NSObject {
 
     // MARK: Menu
 
+    /// The ❄ menu: quick actions only; every setting lives in the Snowdrift window.
     private func buildMenu() {
         let menu = NSMenu()
-        let snow = item("Snow", #selector(toggleSnow(_:)))
-        snow.state = pauseReasons.contains(.off) ? .off : .on
-        menu.addItem(snow)
+        menu.addItem(item("Open Snowdrift…", #selector(openWindow)))
         menu.addItem(.separator())
-        menu.addItem(submenu("Snowfall", Snowfall.allCases.map { ($0.title, $0.rawValue, $0 == snowfall) }, #selector(pickSnowfall(_:))))
-        menu.addItem(submenu("Wind", Wind.allCases.map { ($0.title, $0.rawValue, $0 == wind) }, #selector(pickWind(_:))))
+        let snow = item("Snow", #selector(toggleSnow(_:)))
+        snow.state = snowOn ? .on : .off
+        menu.addItem(snow)
         menu.addItem(item("Clear All Snow", #selector(clearSnow)))
-        let santa = item("Santa Visits", #selector(toggleSanta(_:)))
-        santa.state = santaVisits ? .on : .off
-        menu.addItem(santa)
         menu.addItem(item("Send Santa Now", #selector(sendSantaNow)))
-        // The collection: what the gifts have brought so far.
-        let opened = NSMenuItem(title: "Gifts Opened: \(giftsOpened)", action: nil, keyEquivalent: "")
-        let found = NSMenu()
-        for s in Visit.Surprise.allCases {
-            let n = finds[s.rawValue] ?? 0
-            let row = NSMenuItem(title: "\(Visit.surpriseNames[s] ?? s.rawValue)" + (n > 0 ? "  ×\(n)" : "  (not found yet)"), action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            found.addItem(row)
-        }
-        opened.submenu = found
-        menu.addItem(opened)
-        let precise = item("Precise Dock…", #selector(preciseDock(_:)))
-        precise.state = DockInfo.accessAllowed ? .on : .off
-        preciseDockItem = precise
-        menu.addItem(precise)
-        let preciseCorners = item("Precise Corners…", #selector(preciseCorners(_:)))
-        preciseCorners.state = CornerProbe.allowed ? .on : .off
-        preciseCornersItem = preciseCorners
-        menu.addItem(preciseCorners)
-        let warn = item("Warn When Mac Is Busy", #selector(toggleWarn(_:)))
-        warn.state = warnWhenBusy ? .on : .off
-        menu.addItem(warn)
-        let hide = item("Hide from Screen Sharing", #selector(toggleHide(_:)))
-        hide.state = hideFromSharing ? .on : .off
-        menu.addItem(hide)
-        // Login items are only allowed for a real app bundle (not `swift run`).
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            let login = item("Launch at Login", #selector(toggleLogin(_:)))
-            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            menu.addItem(login)
-        }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Snowdrift", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         menu.delegate = self
         statusItem.menu = menu
+        statusItem.isVisible = showInMenuBar
+        appWindow?.refresh()
     }
 
     private func item(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -430,99 +432,101 @@ final class Controller: NSObject {
         return i
     }
 
-    private func submenu(_ title: String, _ choices: [(String, Int, Bool)], _ action: Selector) -> NSMenuItem {
-        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for (name, tag, selected) in choices {
-            let i = item(name, action)
-            i.tag = tag
-            i.state = selected ? .on : .off
-            sub.addItem(i)
+    @objc private func openWindow() {
+        if appWindow == nil { appWindow = AppWindow(controller: self) { [weak self] in self?.appWindow = nil } }
+        appWindow?.show()
+    }
+
+    /// Opening Snowdrift again (Finder, Launchpad, Spotlight) while it runs shows its window.
+    func reopen() { openWindow() }
+
+    var snowOn: Bool {
+        get { !pauseReasons.contains(.off) }
+        set { setPaused(.off, !newValue); buildMenu() }
+    }
+    var snowfallChoice: Int {
+        get { snowfall.rawValue }
+        set {
+            guard let choice = Snowfall(rawValue: newValue), choice != snowfall else { return }
+            snowfall = choice
+            for (i, o) in overlays.enumerated() { snowpack.setLandingRate(o.renderer.setDensity(choice.density), screen: i) }
+            buildMenu()
         }
-        parent.submenu = sub
-        return parent
     }
-
-    @objc private func toggleSnow(_ sender: NSMenuItem) {
-        setPaused(.off, sender.state == .on)
-        sender.state = pauseReasons.contains(.off) ? .off : .on
-    }
-
-    @objc private func pickSnowfall(_ sender: NSMenuItem) {
-        guard let choice = Snowfall(rawValue: sender.tag) else { return }
-        snowfall = choice
-        for (i, o) in overlays.enumerated() { snowpack.setLandingRate(o.renderer.setDensity(choice.density), screen: i) }
-        buildMenu()
-    }
-
-    @objc private func pickWind(_ sender: NSMenuItem) {
-        guard let choice = Wind(rawValue: sender.tag) else { return }
-        wind = choice
-        for o in overlays { o.renderer.wind = choice.speed }
-        buildMenu()
-    }
-
-    @objc private func clearSnow() { snowpack.clearAll() }
-
-    @objc private func toggleSanta(_ sender: NSMenuItem) {
-        santaVisits.toggle()
-        visit.enabled = santaVisits
-        buildMenu()
-    }
-
-    @objc private func sendSantaNow() { visit.sendNow(at: CACurrentMediaTime() + 1) }
-
-    /// Registers / removes Snowdrift as a login item (macOS shows it in System Settings → General →
-    /// Login Items, where it can also be turned off).
-    @objc private func toggleLogin(_ sender: NSMenuItem) {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled { try service.unregister() } else { try service.register() }
-        } catch {
-            NSLog("Snowdrift: launch at login failed: \(error)")
+    var windChoice: Int {
+        get { wind.rawValue }
+        set {
+            guard let choice = Wind(rawValue: newValue) else { return }
+            wind = choice
+            for o in overlays { o.renderer.wind = choice.speed }
+            buildMenu()
         }
-        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        buildMenu()
     }
-
-    /// Off: asks macOS for Accessibility. On: opens its settings pane (only the user can switch it off).
-    @objc private func preciseDock(_ sender: NSMenuItem) {
+    var santaOn: Bool {
+        get { santaVisits }
+        set { santaVisits = newValue; visit.enabled = newValue; buildMenu() }
+    }
+    var warnBusy: Bool {
+        get { warnWhenBusy }
+        set { warnWhenBusy = newValue; buildMenu() }
+    }
+    var hideSharing: Bool {
+        get { hideFromSharing }
+        set {
+            hideFromSharing = newValue
+            visitView.hideFromSharing = newValue
+            for o in overlays { o.panel.sharingType = newValue ? .none : .readOnly }
+            buildMenu()
+        }
+    }
+    var canLaunchAtLogin: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            let service = SMAppService.mainApp
+            do { if newValue { try service.register() } else { try service.unregister() } } catch {
+                NSLog("Snowdrift: launch at login failed: \(error)")
+            }
+            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            buildMenu()
+        }
+    }
+    var collection: (opened: Int, finds: [(name: String, count: Int)]) {
+        (giftsOpened, Visit.Surprise.allCases.map { (Visit.surpriseNames[$0] ?? $0.rawValue, finds[$0.rawValue] ?? 0) })
+    }
+    func clearAllSnow() { snowpack.clearAll() }
+    func sendSantaSoon() { visit.sendNow(at: CACurrentMediaTime() + 1) }
+    /// Off: asks macOS. On: opens its settings pane (only the user can switch a permission off).
+    func preciseDockTapped() {
         if DockInfo.accessAllowed {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-        } else {
-            allowDockAccess()
-        }
+        } else { allowDockAccess() }
     }
-
-    /// Off: asks macOS for Screen Recording. On: opens its settings pane (only the user can switch it off).
-    @objc private func preciseCorners(_ sender: NSMenuItem) {
+    func preciseCornersTapped() {
         if CornerProbe.allowed {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
-        } else {
-            allowCorners()
-        }
+        } else { allowCorners() }
     }
 
-    @objc private func toggleWarn(_ sender: NSMenuItem) {
-        warnWhenBusy.toggle()
-        buildMenu()
-    }
+    @objc private func toggleSnow(_ sender: NSMenuItem) { snowOn.toggle() }
+    @objc private func clearSnow() { clearAllSnow() }
+    @objc private func sendSantaNow() { sendSantaSoon() }
 
-    @objc private func toggleHide(_ sender: NSMenuItem) {
-        hideFromSharing.toggle()
-        visitView.hideFromSharing = hideFromSharing
-        for o in overlays { o.panel.sharingType = hideFromSharing ? .none : .readOnly }
-        buildMenu()
-    }
 }
 
 /// The menu runs its own event loop (no frames meanwhile): the candy cane ends and the real pointer
 /// comes back while it's open.
 extension Controller: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
-        preciseDockItem?.state = DockInfo.accessAllowed ? .on : .off     // the permissions as macOS has them now
-        preciseCornersItem?.state = CornerProbe.allowed ? .on : .off
         visit.endCane()
         CursorHider.set(hidden: false)
+    }
+}
+
+/// Opening Snowdrift again while it runs (Finder, Launchpad, Spotlight) shows its window.
+extension Controller: NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        reopen()
+        return false
     }
 }

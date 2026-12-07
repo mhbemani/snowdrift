@@ -6,7 +6,8 @@ let shaderSource = """
 using namespace metal;
 
 struct Flake { float y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands; };  // static
-struct Uniforms { float2 viewSize; float time; float wind; float dt; float fade; };   // fade: the blizzard's extra flakes
+struct Uniforms { float2 viewSize; float time; float wind; float dt; float fade; float tintR, tintG, tintB, flakeScale, shading, pad; };   // fade: the blizzard's extra flakes
+static float3 tint(constant Uniforms &u) { return float3(u.tintR, u.tintG, u.tintB); }   // the snow's colour
 struct VOut { float4 pos [[position]]; float2 uv; float alpha; float soft; };
 
 static float4 toNDC(float2 p, float2 viewSize) {          // points, y down -> clip space
@@ -62,14 +63,14 @@ vertex VOut flakeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     if (landed) fade = 0.0;
     VOut o;
     float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;            // triangle-strip quad
-    o.pos = fade > 0.0 ? toNDC(p + corner * f.size * 0.5, u.viewSize) : float4(2, 2, 2, 1);
+    o.pos = fade > 0.0 ? toNDC(p + corner * f.size * u.flakeScale * 0.5, u.viewSize) : float4(2, 2, 2, 1);
     o.uv = corner; o.alpha = f.alpha * fade * u.fade; o.soft = f.soft;
     return o;
 }
 
-fragment float4 flakeFragment(VOut in [[stage_in]]) {
+fragment float4 flakeFragment(VOut in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float a = (1.0 - smoothstep(1.0 - in.soft, 1.0, length(in.uv))) * in.alpha;
-    return float4(a);                                   // premultiplied white
+    return float4(tint(u) * a, a);                      // premultiplied, in the snow's colour
 }
 
 // Clumps: CPU particles (x, y, size, alpha), screen-local.
@@ -158,7 +159,7 @@ vertex POut pileVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     o.slope = (smoothH(h, c + 1, p.count) - smoothH(h, c - 1, p.count)) * (1.0 + p.squash) / (2.0 * p.colW);   // smooth across columns
     return o;
 }
-fragment float4 pileFragment(POut in [[stage_in]]) {
+fragment float4 pileFragment(POut in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
     float d = in.top - in.up;                                   // depth below the snow's surface, pt
     float alpha = saturate(d / max(fwidth(d), 0.35) + 0.5);     // one-pixel soft edge
     if (alpha <= 0.0) discard_fragment();
@@ -169,6 +170,8 @@ fragment float4 pileFragment(POut in [[stage_in]]) {
     col *= 0.93 + 0.07 * light;
     col = mix(col, float3(0.86, 0.90, 0.96), saturate(1.0 - d) * 0.8);       // faint cool line on the edge
     col = mix(col, float3(0.70, 0.76, 0.86), saturate(1.0 - in.up / 1.6) * 0.6 * saturate(in.top / 2.0));   // contact shadow
+    if (u.shading < 0.5) col = mix(float3(0.97, 0.98, 1.0), float3(0.86, 0.90, 0.96), saturate(1.0 - d) * 0.8);   // flat: edge line only
+    col *= tint(u);
     return float4(col * alpha, alpha);
 }
 

@@ -52,6 +52,27 @@ final class Snowpack {
     /// The blizzard surprise makes the piles grow faster (1 = normal).
     var growthBoost: Float = 1
 
+    /// The app's settings: where snow settles, how deep it piles, whether window snow wobbles.
+    private(set) var settle = (windows: true, dock: true, ground: true)
+    var depthScale: Float = 1
+    var wobble = true
+
+    /// Snow stops settling somewhere: what lies there falls off as lumps; turned back on, it collects anew.
+    func setSettle(windows: Bool, dock: Bool, ground: Bool) {
+        settle = (windows, dock, ground)
+        if !windows { parked.removeAll() }
+        for (key, p) in piles {
+            let on: Bool
+            switch key { case .window: on = windows; case .dock: on = dock; case .ground: on = ground }
+            guard !on else { continue }
+            if let s = lastSurfaces[key] {
+                spawnClumps(mass: p.mass, x0: Float(s.x), width: Float(p.h.count) * Physics.colW, y: Float(s.y) - p.lift, heights: p.h)
+            }
+            piles[key] = nil; lastSurfaces[key] = nil
+        }
+        mapsDirty = true
+    }
+
     /// Runs once per frame after the snow (Santa's visit).
     var afterFrame: ((CFTimeInterval) -> Void)?
 
@@ -165,7 +186,7 @@ final class Snowpack {
             let covering = windows.filter { w in screens.contains { s in w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 && w.frame.maxY >= s.frame.maxY - 1 } }
             log("full screen on screens \(fullScreen.sorted()) (screens \(screens.map(\.frame)), covering windows \(covering.map { "\($0.id): \($0.frame)" }))")
         }
-        for (i, w) in windows.enumerated() {
+        for (i, w) in windows.enumerated() where settle.windows {
             let f = w.frame.offsetBy(dx: w.velocity.dx * ahead, dy: w.velocity.dy * ahead)
             // Skip tops hidden under the menu bar (maximized / full-screen windows).
             guard let s = screens.first(where: { $0.frame.contains(CGPoint(x: f.midX, y: max(f.minY, $0.frame.minY))) }),
@@ -179,17 +200,17 @@ final class Snowpack {
             let cut = Self.along(profile, share: Physics.cornerSnowShare)
             guard f.width > CGFloat(2 * cut) + 8 else { continue }
             next.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
-                                depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax,
+                                depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax * depthScale,
                                 profile: profile, cornerOffset: cut, body: f, bodyRadius: profile.first ?? 0,
                                 vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
         }
-        if let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
+        if settle.dock, let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
             next.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
-                                dropsAtEdges: true, maxHeight: Physics.dockMax, radius: dock.cornerRadius(on: screens)))
+                                dropsAtEdges: true, maxHeight: Physics.dockMax * depthScale, radius: dock.cornerRadius(on: screens)))
         }
-        for (i, s) in screens.enumerated() {
+        for (i, s) in screens.enumerated() where settle.ground {
             next.append(Surface(key: .ground(i), x: s.frame.minX, y: s.frame.maxY, width: s.frame.width, height: 0,
-                                depth: 0.95, dropsAtEdges: false, maxHeight: Physics.groundMax))
+                                depth: 0.95, dropsAtEdges: false, maxHeight: Physics.groundMax * depthScale))
         }
         if next.count != surfaces.count || zip(next, surfaces).contains(where: { $0.key != $1.key || $0.x != $1.x || $0.y != $1.y || $0.width != $1.width }) {
             mapsDirty = true
@@ -309,7 +330,7 @@ final class Snowpack {
             }
             if wasLifted || p.lift > 0 { mapsDirty = true }
             if p.contact { p.slideOffset += p.stepSideways(vx: s.vx, dt: dt) }
-            _ = p.stepWobble(dt: dt)
+            if wobble { _ = p.stepWobble(dt: dt) } else { p.lean = 0; p.leanV = 0; p.squash = 0; p.squashV = 0 }
             if p.applySlide() {
                 log("window \(s.key) snow slid (snow speed \(Int(p.us)), window \(Int(s.vx)) pt/s)")
                 mapsDirty = true

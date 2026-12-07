@@ -208,6 +208,8 @@ final class Visit {
     var enabled = true
     /// `--santa-every S` (tests): a visit every S seconds instead of every 20–45 minutes.
     var testInterval: Double?
+    /// How often Santa comes: 1 = every 20–45 minutes, 2 = half as often, 0.5 = twice as often.
+    var spacing: Double = 1
     private var nextAt: Double?
     private var requested = false             // Send Santa Now: comes even with visits turned off
     private var last: Double = 0
@@ -246,7 +248,7 @@ final class Visit {
         if nextAt == nil { nextAt = now + Double.random(in: Self.firstVisit) * 60 }
         if flight == nil, enabled || requested, let at = nextAt, now >= at {
             requested = false
-            nextAt = now + (testInterval ?? Double.random(in: Self.between) * 60)
+            nextAt = now + (testInterval ?? Double.random(in: Self.between) * 60 * spacing)
             if !start(sp, wind: wind) {                                           // all screens in full screen: try in a minute
                 nextAt = now + (testInterval == nil ? 60 : 1)
                 if sp.debugLog { print("Santa: every screen is in full screen; trying again later") }

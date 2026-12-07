@@ -35,7 +35,7 @@ struct Options {
     var fps = 60
     var leadFrames = 1.0
     var snowRate: Float = 1
-    var debug = false, log = false, selfTest = false
+    var debug = false, log = false, selfTest = false, openWindow = false
 
     init(_ args: [String]) {
         func value(_ name: String) -> Double? {
@@ -56,6 +56,7 @@ struct Options {
         debug = args.contains("--debug")
         log = debug || args.contains("--log")
         selfTest = args.contains("--selftest")
+        openWindow = args.contains("--open")
     }
 }
 
@@ -111,6 +112,8 @@ do {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
 }
 
+app.delegate = controller
+if options.openWindow { controller.reopen() }
 if let p = options.busyAt { controller.busyThreshold = p }
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }

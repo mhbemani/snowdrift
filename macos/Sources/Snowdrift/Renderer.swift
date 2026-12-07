@@ -11,7 +11,10 @@ import MetalKit
 
 
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
-private struct Uniforms { var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1 }   // 24 B, matches MSL
+private struct Uniforms {                       // 48 B, matches MSL
+    var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1
+    var tint: (Float, Float, Float) = (1, 1, 1); var flakeScale: Float = 1; var shading: Float = 1; var pad: Float = 0
+}
 private struct Occ { var r: SIMD4<Float>; var depth: Float; var radius: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
 private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash, continuous: Float; var profileCount: UInt32 }   // 48 B
 
@@ -85,6 +88,11 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
     var wind: Float {
         get { uniforms.wind }
         set { uniforms.wind = newValue }
+    }
+
+    /// Appearance: the snow's colour (RGB multiplier), flake size, and soft shading on the piles.
+    func setLook(tint: SIMD3<Float>, flakeScale: Float, shading: Bool) {
+        uniforms.tint = (tint.x, tint.y, tint.z); uniforms.flakeScale = flakeScale; uniforms.shading = shading ? 1 : 0
     }
 
     /// The blizzard surprise, 0...1: heavy, windy flakes over the normal snow. Their buffer exists only
@@ -228,6 +236,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         let screen = snowpack.screens[screenIndex].frame
         let ox = Float(screen.minX), oy = Float(screen.minY)
         enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
 
         // 1. Occluders: depth only.
         occ.removeAll(keepingCapacity: true)
