@@ -97,6 +97,11 @@ final class AppModel: ObservableObject {
     unowned let c: Controller
     /// The section shown (kept here: SwiftUI's @State needs macro plugins the command-line tools lack).
     var pane: Pane? = .home { willSet { objectWillChange.send() } }
+    var update: Updates.State = .idle { willSet { objectWillChange.send() } }
+    func checkForUpdates() {
+        update = .checking
+        Task { @MainActor in update = await Updates.check() }
+    }
     init(_ c: Controller) { self.c = c }
 
     /// A setting of the controller as a SwiftUI binding.
@@ -142,7 +147,7 @@ private struct AppView: View {
                 case .santa: SantaPane(model: model)
                 case .access: AccessPane(model: model)
                 case .system: SystemPane(model: model)
-                case .about: AboutPane()
+                case .about: AboutPane(model: model)
                 }
             }
             .navigationTitle((pane ?? .home).title)
@@ -316,24 +321,68 @@ private struct SystemPane: View {
 }
 
 private struct AboutPane: View {
+    @ObservedObject var model: AppModel
     var body: some View {
         VStack(spacing: 10) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
             Text("Snowdrift").font(.title2.bold())
-            Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev") · macOS 14 or later")
+            Text("Version \(Updates.current) · macOS 14 or later")
                 .foregroundStyle(.secondary)
             Text("Snow that falls over your desktop, piles up on your windows and the Dock, and now and then brings a visit from Santa.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
             HStack {
-                Link("Check for Updates", destination: URL(string: "https://github.com/mhbemani/snowdrift/releases")!)
+                Button("Check for Updates") { model.checkForUpdates() }
                     .buttonStyle(.borderedProminent)
-                Link("GitHub", destination: URL(string: "https://github.com/mhbemani/snowdrift")!)
+                    .disabled(model.update == .checking)
+                Link("GitHub", destination: Updates.repo)
                     .buttonStyle(.bordered)
             }
             .padding(.top, 6)
+            Group {
+                switch model.update {
+                case .idle: Text("Snowdrift goes online only when you click Check for Updates.")
+                case .checking: Text("Checking…")
+                case .latest: Text("You have the latest version.")
+                case .failed: Text("Couldn’t reach GitHub. Try again later.")
+                case .available(let version, let url):
+                    HStack(spacing: 6) { Text("Snowdrift \(version) is available."); Link("Download", destination: url) }
+                }
+            }
+            .font(.callout).foregroundStyle(.secondary)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Check for Updates: one request to GitHub's public releases list, only when the button is clicked.
+/// Mac releases are tagged vX.Y.Z (Windows ones windows-vX.Y.Z, skipped). Nothing about the Mac is sent.
+enum Updates {
+    static let repo = URL(string: "https://github.com/mhbemani/snowdrift")!
+    static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
+    enum State: Equatable { case idle, checking, latest, failed, available(String, URL) }
+
+    /// The newest Mac release above `current`, from (tag, page) pairs, newest first or not.
+    static func newer(than current: String, in releases: [(tag: String, url: URL)]) -> (String, URL)? {
+        func parts(_ v: String) -> [Int] { v.split(separator: ".").map { Int($0) ?? 0 } }
+        let mac = releases.compactMap { r -> (String, URL)? in
+            guard r.tag.hasPrefix("v"), parts(String(r.tag.dropFirst())).count >= 2 else { return nil }
+            return (String(r.tag.dropFirst()), r.url)
+        }
+        guard let best = mac.max(by: { parts($0.0).lexicographicallyPrecedes(parts($1.0)) }) else { return nil }
+        return parts(current).lexicographicallyPrecedes(parts(best.0)) ? best : nil
+    }
+
+    static func check() async -> State {
+        struct Release: Decodable { let tag_name: String; let html_url: URL; let draft: Bool; let prerelease: Bool }
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/mhbemani/snowdrift/releases?per_page=30")!)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let list = try? JSONDecoder().decode([Release].self, from: data) else { return .failed }
+        let found = newer(than: current, in: list.filter { !$0.draft && !$0.prerelease }.map { ($0.tag_name, $0.html_url) })
+        return found.map { .available($0.0, $0.1) } ?? .latest
     }
 }
 

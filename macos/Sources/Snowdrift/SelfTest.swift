@@ -219,6 +219,34 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     snowpack.frame(now: CACurrentMediaTime() + 3)
     snowpack.resetScreens(original)
 
+    // 7b. Where snow settles (the window's switches): the screen bottom turned off has no surface or
+    //     pile; back on, it returns. How deep it piles scales the surfaces' limits.
+    func hasGround() -> (surface: Bool, pile: Bool) {
+        (snowpack.surfaces.contains { if case .ground = $0.key { return true } else { return false } },
+         snowpack.piles.keys.contains { if case .ground = $0 { return true } else { return false } })
+    }
+    if !original.isEmpty {
+        snowpack.frame(now: CACurrentMediaTime() + 4)
+        if hasGround() != (true, true) { fail.append("settle: no ground to start with") }
+        snowpack.setSettle(windows: true, dock: true, ground: false)
+        snowpack.frame(now: CACurrentMediaTime() + 5)
+        if hasGround() != (false, false) { fail.append("settle: ground still there when turned off \(hasGround())") }
+        snowpack.setSettle(windows: true, dock: true, ground: true)
+        snowpack.depthScale = 0.5
+        snowpack.frame(now: CACurrentMediaTime() + 6)
+        if hasGround() != (true, true) { fail.append("settle: ground didn't come back") }
+        if let g = snowpack.surfaces.first(where: { if case .ground = $0.key { return true } else { return false } }),
+           abs(g.maxHeight - Physics.groundMax * 0.5) > 0.001 { fail.append("depth: ground limit \(g.maxHeight), wanted \(Physics.groundMax * 0.5)") }
+        snowpack.depthScale = 1
+    }
+
+    // 7c. Check for Updates picks the newest Mac release (vX.Y.Z; Windows tags skipped), numerically.
+    let site = URL(string: "https://example.invalid")!
+    let tags = ["windows-v9.0.0", "v1.2.2", "v1.10.0", "v1.9.3"].map { (tag: $0, url: site) }
+    if Updates.newer(than: "1.2.2", in: tags)?.0 != "1.10.0" { fail.append("updates: 1.10.0 not seen as newest") }
+    if Updates.newer(than: "1.10.0", in: tags) != nil { fail.append("updates: offered an update to the newest version") }
+    if Updates.newer(than: "1.2.2", in: [(tag: "windows-v2.0.0", url: site)]) != nil { fail.append("updates: offered a Windows release") }
+
     // 8. Lumps fade: full at the start, gone at their reach.
     var lump = Clump(x: 0, y: 0, vx: 0, vy: 0, mass: 1, size: 3, gk: 1, reach: 300)
     if lump.alpha < 0.999 { fail.append("lump: not fully visible at start") }

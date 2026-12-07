@@ -53,7 +53,7 @@ The full plan is in [docs/Snowdrift-Starter-Sheet.pdf](docs/Snowdrift-Starter-Sh
 - **Zero cost when nobody's looking.** Drawing and window polling stop entirely while snow is off, the screen is locked, the screensaver runs or the displays sleep; Low Power Mode halves the frame rate.
 - **Each window's own corner, measured once.** Apps round their windows differently (Finder about 16 pt, Telegram about 29 pt) and macOS reports none of it: the window server keeps every window as a plain rectangle. With Precise Corners on, the first time a window shows up its top-left 40×40 pt are captured once (that window alone, without its shadow) and the transparency gives the curve; it's kept until the window closes. Snow covers the first two-thirds of the curve and tucks just behind its own window, while staying in that window's place among the others.
 - **Space switches.** A window the system moves (coming back from another Space or a full-screen app) carries its snow locked on until it stops, and the frame rate goes up for those moments.
-- **No permissions needed, no network.** By default only window rectangles are read (no titles, no pixels). Precise Dock (Accessibility) and Precise Corners (Screen Recording) are optional; each is offered once, and nothing is saved or sent.
+- **No permissions needed, no network.** By default only window rectangles are read (no titles, no pixels). It goes online only when you click Check for Updates (one request to GitHub's public release list; nothing about your Mac is sent). Precise Dock (Accessibility) and Precise Corners (Screen Recording) are optional; each is offered once, and nothing is saved or sent.
 
 Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depends on system load) and 20–50 MB of memory at 60 fps.
 
@@ -67,7 +67,7 @@ Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depen
    open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. You only do this once.
 4. A ❄ appears in the menu bar. Turn on **Launch at Login** there if you want it every day.
 
-Works on Apple Silicon and Intel Macs with macOS 14 or later. It needs no permissions (two optional ones make the Dock and corners exact) and uses no network.
+Works on Apple Silicon and Intel Macs with macOS 14 or later. It needs no permissions (two optional ones make the Dock and corners exact) and uses no network (except Check for Updates, when you click it).
 
 ### Windows
 
