@@ -482,45 +482,49 @@ private struct SnowPreview: View {
     var shading = true
 
     var body: some View {
-        let rgb = Controller.snowColors[color].rgb
-        let snow = Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))
-        let scale = [0.7, 1, 1.5][flakeSize], pile = [4.0, 8, 13][depth]
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !snowing)) { tl in
-            Canvas { ctx, size in
-                let t = tl.date.timeIntervalSinceReferenceDate
-                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.13, green: 0.19, blue: 0.31)))
-                let windows = [CGRect(x: size.width * 0.08, y: size.height * 0.42, width: size.width * 0.42, height: size.height * 0.7),
-                               CGRect(x: size.width * 0.58, y: size.height * 0.6, width: size.width * 0.32, height: size.height * 0.6)]
-                for (i, w) in windows.enumerated() {
-                    ctx.fill(Path(roundedRect: w, cornerRadius: 8), with: .color(Color(red: 0.23 + 0.04 * Double(i), green: 0.32 + 0.04 * Double(i), blue: 0.5 + 0.05 * Double(i))))
-                    // A lumpy mound: full height in the middle, thinning out over the corners.
-                    var mound = Path()
-                    let x0 = w.minX + 4, x1 = w.maxX - 4, steps = 48
-                    mound.move(to: CGPoint(x: x0, y: w.minY + 2))
-                    for k in 0...steps {
-                        let x = x0 + (x1 - x0) * Double(k) / Double(steps)
-                        let edge = min(1, min(x - x0, x1 - x) / 14)
-                        let lump = 0.8 + 0.2 * sin(x / 7 + Double(i) * 2) * sin(x / 17)
-                        mound.addLine(to: CGPoint(x: x, y: w.minY - pile * edge * lump))
-                    }
-                    mound.addLine(to: CGPoint(x: x1, y: w.minY + 2))
-                    mound.closeSubpath()
-                    ctx.fill(mound, with: shading ? .linearGradient(Gradient(colors: [snow, snow.opacity(0.82)]),
-                                                                     startPoint: CGPoint(x: 0, y: w.minY - pile), endPoint: CGPoint(x: 0, y: w.minY + 2))
-                                                  : .color(snow))
-                }
-                guard snowing else { return }
-                let n = Int(40 * density)
-                for i in 0..<n {
-                    let r = sin(Double(i) * 12.9898) * 43758.5453, fx = r - r.rounded(.down)
-                    let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
-                    let y = (t * speed + Double(i) * 37).truncatingRemainder(dividingBy: size.height + 10) - 5
-                    let x = fx * size.width + sin(t * 0.8 + Double(i)) * 4
-                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: d, height: d)), with: .color(snow.opacity(0.9)))
-                }
-            }
+            Canvas { ctx, size in draw(&ctx, size, t: tl.date.timeIntervalSinceReferenceDate) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityHidden(true)
+    }
+
+    /// One frame (split out of `body`: the compiler type-checks it much faster this way).
+    private func draw(_ ctx: inout GraphicsContext, _ size: CGSize, t: Double) {
+        let rgb = Controller.snowColors[color].rgb
+        let snow = Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))
+        let scale: Double = [0.7, 1, 1.5][flakeSize], pile: Double = [4.0, 8, 13][depth]
+        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.13, green: 0.19, blue: 0.31)))
+        let windows = [CGRect(x: size.width * 0.08, y: size.height * 0.42, width: size.width * 0.42, height: size.height * 0.7),
+                       CGRect(x: size.width * 0.58, y: size.height * 0.6, width: size.width * 0.32, height: size.height * 0.6)]
+        for (i, w) in windows.enumerated() {
+            let k = Double(i)
+            let body = Color(red: 0.23 + 0.04 * k, green: 0.32 + 0.04 * k, blue: 0.5 + 0.05 * k)
+            ctx.fill(Path(roundedRect: w, cornerRadius: 8), with: .color(body))
+            // A lumpy mound: full height in the middle, thinning out over the corners.
+            var mound = Path()
+            let x0 = w.minX + 4, x1 = w.maxX - 4, steps = 48
+            mound.move(to: CGPoint(x: x0, y: w.minY + 2))
+            for k in 0...steps {
+                let x = x0 + (x1 - x0) * Double(k) / Double(steps)
+                let edge = min(1, min(x - x0, x1 - x) / 14)
+                let lump = 0.8 + 0.2 * sin(x / 7 + Double(i) * 2) * sin(x / 17)
+                mound.addLine(to: CGPoint(x: x, y: w.minY - pile * edge * lump))
+            }
+            mound.addLine(to: CGPoint(x: x1, y: w.minY + 2))
+            mound.closeSubpath()
+            let shaded = GraphicsContext.Shading.linearGradient(Gradient(colors: [snow, snow.opacity(0.82)]),
+                                                                 startPoint: CGPoint(x: 0, y: w.minY - pile), endPoint: CGPoint(x: 0, y: w.minY + 2))
+            ctx.fill(mound, with: shading ? shaded : .color(snow))
+        }
+        guard snowing else { return }
+        let n = Int(40 * density)
+        for i in 0..<n {
+            let r = sin(Double(i) * 12.9898) * 43758.5453, fx = r - r.rounded(.down)
+            let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
+            let y = (t * speed + Double(i) * 37).truncatingRemainder(dividingBy: size.height + 10) - 5
+            let x = fx * size.width + sin(t * 0.8 + Double(i)) * 4
+            ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: d, height: d)), with: .color(snow.opacity(0.9)))
+        }
     }
 }

@@ -1,5 +1,5 @@
 import AppKit
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 /// Precise Corners (opt-in): each window's real top corner, measured once from the window's own image.
 ///
