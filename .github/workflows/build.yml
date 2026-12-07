@@ -1,0 +1,33 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    defaults: { run: { working-directory: macos } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (release)
+        run: swift build -c release
+      - name: Self-test (physics and corners)
+        run: .build/release/Snowdrift --selftest
+
+  windows:
+    runs-on: windows-latest
+    defaults: { run: { working-directory: windows } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (GNU target, as the release builds use)
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+      - name: Build (release)
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: Self-test
+        shell: pwsh
+        run: |                       # a GUI-subsystem exe: wait for it and pass its exit code on
+          $p = Start-Process -FilePath target/x86_64-pc-windows-gnu/release/snowdrift.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+          exit $p.ExitCode
