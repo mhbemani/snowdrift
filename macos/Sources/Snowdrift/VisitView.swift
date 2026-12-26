@@ -1,6 +1,17 @@
 import AppKit
 import QuartzCore
 
+extension VisitAtlas {
+    /// Shared sprite order for the desktop and the settings window's collection. Each caller
+    /// owns its images so closing the window or ending the visit can release them.
+    static func images() -> [CGImage]? {
+        guard let data = Data(base64Encoded: png), let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let atlas = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let cut = rects.compactMap { atlas.cropping(to: $0) }
+        return cut.count == rects.count ? cut : nil
+    }
+}
+
 /// Draws `Visit` with Core Animation at full Retina sharpness (the snow overlay draws at 1x, which
 /// would blur the sprites' outlines). A full-screen, click-through panel exists per screen only while
 /// something moves on it (the team, a falling gift, glints). A resting gift is drawn in its own small
@@ -23,16 +34,19 @@ final class VisitView {
     private var items: [Visit.Item] = []
     private var drawn: [Visit.Item] = []          // what the layers show now
     private let visit: Visit
-    var hideFromSharing = true { didSet { for p in panels.values { p.panel.sharingType = hideFromSharing ? .none : .readOnly } } }
+    private(set) var replacesPointer = false
+    var hideFromSharing = true {
+        didSet {
+            for p in panels.values { p.panel.sharingType = hideFromSharing ? .none : .readOnly }
+            for b in buttons.values { b.panel.sharingType = hideFromSharing ? .none : .readOnly }
+        }
+    }
 
     init(visit: Visit) { self.visit = visit }
 
     private func loadArt() -> Bool {
         if !images.isEmpty { return true }
-        guard let data = Data(base64Encoded: VisitAtlas.png), let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let atlas = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return false }
-        let cut = VisitAtlas.rects.compactMap { atlas.cropping(to: $0) }
-        guard cut.count == VisitAtlas.rects.count else { return false }
+        guard let cut = VisitAtlas.images() else { return false }
         images = cut
         shaded = (1...3).map { Self.darken(cut[$0], by: 0.8) ?? cut[$0] }
         return true
@@ -52,19 +66,23 @@ final class VisitView {
     /// Mirrors the model onto layers. `screens` in global top-left points.
     func update(screens: [ScreenInfo], hidden: Bool) {
         if hidden || !visit.isActive {
+            replacesPointer = false
             if !panels.isEmpty || !buttons.isEmpty { tearDown() }
             if !visit.isActive && !images.isEmpty { images = []; shaded = [] }   // the visit is over: free the art
             return
         }
-        guard loadArt() else { return }
+        guard loadArt() else { replacesPointer = false; return }
         visit.items(into: &items)
         // A resting gift doesn't change for seconds (it only wiggles every ~5 s): don't touch the
         // layers then, so the window server doesn't recomposite an unchanged picture 60 times a second.
         if items == drawn && !(panels.isEmpty && buttons.isEmpty) { return }
         drawn = items
+        replacesPointer = false
+        let pointerScreen = visit.caneHotspot.flatMap { p in screens.firstIndex { $0.frame.contains(p) } }
         // Which screen each item is on (by its centre).
         func screen(_ x: Float, _ y: Float) -> Int? {
-            screens.firstIndex { $0.frame.insetBy(dx: -200, dy: -200).contains(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
+            let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
+            return screens.firstIndex { $0.frame.contains(point) } ?? screens.firstIndex { $0.frame.insetBy(dx: -200, dy: -200).contains(point) }
         }
         var used: [Int: (sprites: Int, ropes: Int)] = [:]
         var resting: [Int: [(z: Int, s: Visit.Sprite)]] = [:]
@@ -75,10 +93,12 @@ final class VisitView {
             switch item {
             case .sprite(let s):
                 if s.gift > 0 { resting[s.gift, default: []].append((z, s)); continue }
-                guard let si = screen(s.x, s.y), let root = root(si, screens) else { continue }
+                let si = s.art == Visit.Art.cane.rawValue ? pointerScreen : screen(s.x, s.y)
+                guard let si, let root = root(si, screens) else { continue }
                 let n = used[si, default: (0, 0)].sprites
                 used[si, default: (0, 0)].sprites = n + 1
                 apply(s, to: spriteLayer(si, n, root), origin: screens[si].frame.origin, z: z)
+                if s.replacesPointer { replacesPointer = panels[si]?.panel.isVisible == true }
             case .shade(let alpha, let rect):
                 guard let si = screen(Float(rect.midX), Float(rect.midY)), let root = root(si, screens) else { continue }
                 used[si] = used[si] ?? (0, 0)
@@ -130,7 +150,7 @@ final class VisitView {
         CATransaction.commit()
         for si in panels.keys where used[si] == nil { closePanel(si) }
         // The candy cane is the pointer: above menus and everything, like the real one.
-        let level: NSWindow.Level = visit.caneActive ? NSWindow.Level(Int(CGWindowLevelForKey(.cursorWindow))) : .statusBar
+        let level: NSWindow.Level = pointerScreen != nil ? NSWindow.Level(Int(CGWindowLevelForKey(.cursorWindow))) : .statusBar
         for p in panels.values where p.panel.level != level { p.panel.level = level }
     }
 

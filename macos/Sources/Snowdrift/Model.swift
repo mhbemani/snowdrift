@@ -5,6 +5,7 @@ struct ScreenInfo {
     var frame: CGRect
     var menuBar: CGFloat          // height of the menu bar strip at the top
     var dockThickness: CGFloat    // Dock area at the bottom (0 if hidden or on the side)
+    var maxFPS: Int = 60          // display maximum; pacing is calculated per overlay
     var landingRate: Float = 0    // landing flakes per second reaching the ground line (set by renderer)
 }
 

@@ -5,8 +5,8 @@ import ServiceManagement
 /// Menu bar, settings, pause rules, displays and the Dock.
 ///
 /// Pausing: drawing *and* window polling stop entirely (0 CPU) while any reason holds: snow turned
-/// off, displays asleep, screen locked, screensaver running, no display. Low Power Mode halves the
-/// frame rate.
+/// off, displays asleep, screen locked, screensaver running, no display. Low Power Mode caps drawing
+/// at 30 fps per display.
 @MainActor
 final class Controller: NSObject {
     enum Snowfall: Int, CaseIterable { case light, medium, heavy
@@ -31,11 +31,11 @@ final class Controller: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let defaults = UserDefaults.standard
 
-    private var snowfall: Snowfall {
+    private(set) var snowfall: Snowfall {
         get { Snowfall(rawValue: defaults.object(forKey: "snowfall") as? Int ?? 1) ?? .medium }
         set { defaults.set(newValue.rawValue, forKey: "snowfall") }
     }
-    private var wind: Wind {
+    private(set) var wind: Wind {
         get { Wind(rawValue: defaults.object(forKey: "wind") as? Int ?? 1) ?? .breeze }
         set { defaults.set(newValue.rawValue, forKey: "wind") }
     }
@@ -93,9 +93,14 @@ final class Controller: NSObject {
     // rarely/sometimes/often.
     static let snowColors: [(name: String, rgb: SIMD3<Float>)] = [("Pure white", [1, 1, 1]), ("Moonlight", [0.86, 0.91, 1]),
                                                                 ("Lilac", [0.92, 0.88, 1]), ("Warm", [1, 0.96, 0.88])]
-    private func int(_ key: String, _ fallback: Int) -> Int { defaults.object(forKey: key) as? Int ?? fallback }
+    // A preference from a newer build can point past the options in this one. Validate once,
+    // before either the controls, their preview or the renderer uses it as an array index.
+    private func int(_ key: String, _ fallback: Int, count: Int = 3) -> Int {
+        guard let value = defaults.object(forKey: key) as? Int, (0..<count).contains(value) else { return fallback }
+        return value
+    }
     private func bool(_ key: String) -> Bool { defaults.object(forKey: key) as? Bool ?? true }
-    var snowColor: Int { get { int("snowColor", 0) } set { defaults.set(newValue, forKey: "snowColor"); applySettings() } }
+    var snowColor: Int { get { int("snowColor", 0, count: Self.snowColors.count) } set { defaults.set(newValue, forKey: "snowColor"); applySettings() } }
     var flakeSize: Int { get { int("flakeSize", 1) } set { defaults.set(newValue, forKey: "flakeSize"); applySettings() } }
     var pileDepth: Int { get { int("pileDepth", 1) } set { defaults.set(newValue, forKey: "pileDepth"); applySettings() } }
     var santaOften: Int { get { int("santaOften", 1) } set { defaults.set(newValue, forKey: "santaOften"); applySettings() } }
@@ -107,15 +112,17 @@ final class Controller: NSObject {
     var showInMenuBar: Bool { get { bool("showInMenuBar") } set { defaults.set(newValue, forKey: "showInMenuBar"); buildMenu() } }
     var onGround: Bool { get { bool("onGround") } set { defaults.set(newValue, forKey: "onGround"); applySettings() } }
 
+    var flakeScale: Float { [0.7, 1, 1.5][flakeSize] }
+    var depthScale: Float { [0.5, 1, 1.6][pileDepth] }
+
     /// Puts the settings above into the snow, the renderers and Santa's schedule.
     private func applySettings() {
-        let rgb = Self.snowColors[min(max(snowColor, 0), Self.snowColors.count - 1)].rgb
-        let scale: Float = [0.7, 1, 1.5][min(max(flakeSize, 0), 2)]
-        for o in overlays { o.renderer.setLook(tint: rgb, flakeScale: scale, shading: shading) }
-        snowpack.depthScale = [0.5, 1, 1.6][min(max(pileDepth, 0), 2)]
+        let rgb = Self.snowColors[snowColor].rgb
+        for o in overlays { o.renderer.setLook(tint: rgb, flakeScale: flakeScale, shading: shading) }
+        snowpack.depthScale = depthScale
         snowpack.wobble = wobble
         if snowpack.settle != (onWindows, onDock, onGround) { snowpack.setSettle(windows: onWindows, dock: onDock, ground: onGround) }
-        visit.spacing = [2, 1, 0.5][min(max(santaOften, 0), 2)]
+        visit.spacing = [2, 1, 0.5][santaOften]
         appWindow?.refresh()
     }
     private var busyQuietUntil: CFTimeInterval = 0
@@ -123,7 +130,7 @@ final class Controller: NSObject {
     var busyThreshold: Double = 85
 
     init(gpu: GPU, dock: DockInfo, snowpack: Snowpack, tracker: WindowTracker, fps: Int,
-         screens: @escaping () -> [ScreenInfo]) throws {
+         screens: @escaping () -> [ScreenInfo], benchmarking: Bool = false) throws {
         self.gpu = gpu; self.dock = dock; self.snowpack = snowpack; self.tracker = tracker
         self.baseFPS = fps; self.screens = screens
         super.init()
@@ -132,7 +139,7 @@ final class Controller: NSObject {
         visitView.hideFromSharing = hideFromSharing
         snowpack.afterFrame = { [weak self] now in self?.visitFrame(now) }
         visit.onSurprise = { [weak self] s in
-            guard let self else { return }
+            guard let self, !benchmarking else { return }     // test gifts don't count towards the collection
             self.giftsOpened += 1
             self.finds[s.rawValue, default: 0] += 1
             self.buildMenu()
@@ -148,8 +155,49 @@ final class Controller: NSObject {
         RunLoop.main.add(timer, forMode: .common)
         corners.log = snowpack.debugLog
         if snowpack.debugLog { print("corners: Screen Recording \(CornerProbe.allowed ? "allowed" : "not allowed")") }
-        offerDockAccess()
-        offerCorners()
+        if !benchmarking {
+            offerDockAccess()
+            offerCorners()
+        }
+    }
+
+    /// Measure the real overlay, including window polling, Metal presentation and any requested visits.
+    func benchmark(seconds: Double) {
+        busyQuietUntil = .infinity
+        print("bench: \(gpu.device.name), requested \(baseFPS) fps, \(snowfall.title) snow, \(wind.title) wind; warming up 3 s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+            for (i, o) in overlays.enumerated() {
+                let s = snowpack.screens[i], pacer = o.renderer.pacer
+                print("bench: screen \(i): \(Int(s.frame.width))×\(Int(s.frame.height)) pt, \(s.maxFPS) Hz, target \(pacer.target) fps, driver \(pacer.driver) Hz")
+            }
+            let gpu0 = gpu.meter.snapshot(), cpu0 = LoadWatch.ownCPUSeconds(), start = CACurrentMediaTime()
+            // Wrap the normal callback only during the run. `now` is the start of Snowpack.frame.
+            let after = snowpack.afterFrame
+            var frames = 0, snowTime = 0.0, visitTime = 0.0
+            snowpack.afterFrame = { now in
+                let t = CACurrentMediaTime()
+                after?(now)
+                snowTime += t - now
+                visitTime += CACurrentMediaTime() - t
+                frames += 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [self] in
+                let dt = CACurrentMediaTime() - start, cpu = LoadWatch.ownCPUSeconds() - cpu0
+                let gpu1 = gpu.meter.snapshot(), mb = LoadWatch.footprintMB()
+                for i in overlays.indices {
+                    let drawn = gpu1.frames[i, default: 0] - gpu0.frames[i, default: 0]
+                    print(String(format: "bench: screen %d: %d frames in %.2f s (%.2f fps)", i, drawn, dt, Double(drawn) / dt))
+                }
+                print(String(format: "bench: CPU %.2f%% of one core; Metal %.2f%%; footprint %.1f MiB (peak %.1f)",
+                             cpu / dt * 100, (gpu1.seconds - gpu0.seconds) / dt * 100, mb.current, mb.peak))
+                if frames > 0 {
+                    print(String(format: "bench: mean wall time per tick: snow %.1f µs, visits %.1f µs; %d surfaces", snowTime * 1e6 / Double(frames),
+                                 visitTime * 1e6 / Double(frames), snowpack.surfaces.count))
+                }
+                print("bench (including warm-up): \(tracker.stats())")
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     /// Precise Corners: every 2 s, windows seen for the first time get their corner measured once
@@ -217,7 +265,7 @@ final class Controller: NSObject {
     private func checkLoad() {
         guard let s = load.sample() else { return }
         lastLoad = s
-        appWindow?.refresh()
+        appWindow?.refreshLoad()
         if snowpack.debugLog {
             print(String(format: "load: CPU %.0f%%, GPU %@; Snowdrift %.2f%% of a core, GPU %.2f%%, %.0f MB",
                          s.systemCPU, s.systemGPU.map { String(format: "%.0f%%", $0) } ?? "?", s.ownCPU, s.ownGPU, s.ownMB))
@@ -234,6 +282,9 @@ final class Controller: NSObject {
     // MARK: Overlays (one per display)
 
     private func buildOverlays() throws {
+        // Visit panels use the same display indices and frames as the snow overlays.
+        CursorHider.set(hidden: false)
+        visitView.update(screens: snowpack.screens, hidden: true)
         for o in overlays { o.view.isPaused = true; o.view.delegate = nil; o.panel.orderOut(nil); o.panel.close() }
         overlays = []
         let infos = screens()
@@ -260,10 +311,10 @@ final class Controller: NSObject {
         panel.isReleasedWhenClosed = false
 
         let view = MTKView(frame: CGRect(origin: .zero, size: screen.frame.size), device: gpu.device)
+        view.isPaused = true                         // applyPause starts all views once their rates are set
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.layer?.isOpaque = false
-        view.preferredFramesPerSecond = currentFPS
         // Render at 1x instead of Retina 2x: flakes are soft dots, so it looks the same,
         // but each drawable is 4x smaller (GPU memory + compositor work).
         view.autoResizeDrawable = false
@@ -276,7 +327,8 @@ final class Controller: NSObject {
 
         let renderer = try SnowRenderer(gpu: gpu, size: screen.frame.size, screenIndex: index,
                                         snowpack: snowpack, tracker: tracker,
-                                        density: snowfall.density, wind: wind.speed)
+                                        density: snowfall.density, wind: wind.speed,
+                                        pacer: framePacer(for: index))
         snowpack.setLandingRate(renderer.landingRate, screen: index)
         view.delegate = renderer
         panel.contentView = view
@@ -284,29 +336,45 @@ final class Controller: NSObject {
         return (panel, view, renderer)
     }
 
-    // MARK: Santa's visit
+    private func framePacer(for index: Int) -> FramePacer {
+        FramePacer(requested: baseFPS, display: snowpack.screens[index].maxFPS,
+                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, boosted: boosted)
+    }
+
+    private func applyFrameRates() {
+        for (i, o) in overlays.enumerated() {
+            let pacer = framePacer(for: i), previous = o.renderer.pacer
+            if o.view.isPaused || pacer.target != previous.target || pacer.driver != previous.driver {
+                o.renderer.pacer = pacer
+            }
+            if o.view.preferredFramesPerSecond != pacer.driver { o.view.preferredFramesPerSecond = pacer.driver }
+        }
+    }
 
     /// While the system moves windows (a Space switch), draw at the display's top rate so the snow keeps
-    /// up with them; back to the normal rate after.
+    /// up with them; back to the normal rate after. Low Power Mode always takes precedence.
     private var boosted = false
     private func boostDuringSystemMotion(_ now: CFTimeInterval) {
         let want = now < snowpack.systemMotionUntil
         guard want != boosted else { return }
         boosted = want
-        for o in overlays {
-            o.view.preferredFramesPerSecond = want ? (o.panel.screen?.maximumFramesPerSecond ?? currentFPS) : currentFPS
-        }
+        applyFrameRates()
     }
+
+    // MARK: Santa's visit
 
     private func visitFrame(_ now: CFTimeInterval) {
         boostDuringSystemMotion(now)
         visit.mouseDown = NSEvent.pressedMouseButtons & 1 != 0
+        let previousAction = appWindow == nil ? nil : santaAction
         visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
-        CursorHider.set(hidden: visit.caneActive)                    // the candy cane stands in for the pointer
+        if let previousAction, previousAction != santaAction { appWindow?.refresh() }
         let blizzard = visit.blizzard
         for o in overlays where o.renderer.blizzard != blizzard { o.renderer.blizzard = blizzard }
         snowpack.growthBoost = 1 + 49 * blizzard                      // piles grow 50x as fast at its height
         visitView.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
+        // Only a fully opaque cane placed on the pointer's display can replace the real cursor.
+        CursorHider.set(hidden: visitView.replacesPointer)
         if let dir = snapshotDir, visit.isActive, now - lastSnapshot >= 0.2 {
             lastSnapshot = now
             visitView.snapshot(to: "\(dir)/visit-\(Int(now * 10)).png", surfaces: snowpack.surfaces, screens: snowpack.screens)
@@ -314,7 +382,10 @@ final class Controller: NSObject {
     }
 
     /// `--santa S`: a visit S seconds from now.
-    func sendSanta(after seconds: Double) { visit.sendNow(at: CACurrentMediaTime() + seconds) }
+    func sendSanta(after seconds: Double) {
+        visit.sendNow(at: CACurrentMediaTime() + seconds)
+        appWindow?.refresh()
+    }
 
     /// `--surprise-cycle`, `--auto-open S`: gifts bring the surprises in turn / open themselves (tests).
     func testSurprises(cycle: Bool, autoOpen: Double?, only: String?) {
@@ -331,8 +402,6 @@ final class Controller: NSObject {
 
     // MARK: Pause rules
 
-    private var currentFPS: Int { ProcessInfo.processInfo.isLowPowerModeEnabled ? min(baseFPS, 30) : baseFPS }
-
     private func setPaused(_ reason: PauseReason, _ on: Bool) {
         if on { pauseReasons.insert(reason) } else { pauseReasons.remove(reason) }
         applyPause()
@@ -340,9 +409,10 @@ final class Controller: NSObject {
 
     private func applyPause() {
         let paused = !pauseReasons.isEmpty
+        if paused { boosted = false }
+        applyFrameRates()
         for o in overlays {
             o.view.isPaused = paused
-            o.view.preferredFramesPerSecond = currentFPS
             if pauseReasons.contains(.off) { o.panel.orderOut(nil) } else { o.panel.orderFrontRegardless() }
         }
         tracker.setRunning(!paused)
@@ -399,8 +469,10 @@ final class Controller: NSObject {
 
     private func screensChanged() {
         let new = screens()
-        if !new.isEmpty, new.map(\.frame) == snowpack.screens.map(\.frame) {
-            snowpack.updateScreenMetrics(new)                  // same displays: just Dock / menu bar sizes
+        if !new.isEmpty, new.count == overlays.count, new.map(\.frame) == snowpack.screens.map(\.frame) {
+            // A refresh-rate change alone shouldn't reset the Dock and ground piles.
+            snowpack.updateScreenMetrics(new)
+            applyFrameRates()
         } else {
             do { try buildOverlays() } catch { NSLog("Snowdrift: rebuilding overlays failed: \(error)") }
         }
@@ -417,7 +489,7 @@ final class Controller: NSObject {
         snow.state = snowOn ? .on : .off
         menu.addItem(snow)
         menu.addItem(item("Clear All Snow", #selector(clearSnow)))
-        menu.addItem(item("Send Santa Now", #selector(sendSantaNow)))
+        menu.addItem(item(santaAction.rawValue, #selector(sendSantaNow)))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Snowdrift", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         menu.delegate = self
@@ -497,11 +569,27 @@ final class Controller: NSObject {
             buildMenu()
         }
     }
-    var collection: (opened: Int, finds: [(name: String, count: Int)]) {
-        (giftsOpened, Visit.Surprise.allCases.map { (Visit.surpriseNames[$0] ?? $0.rawValue, finds[$0.rawValue] ?? 0) })
+    var collection: (opened: Int, finds: [String: Int]) {
+        (giftsOpened, finds)
     }
-    func clearAllSnow() { snowpack.clearAll() }
-    func sendSantaSoon() { visit.sendNow(at: CACurrentMediaTime() + 1) }
+    private(set) var clearedAt: Date?
+    func clearAllSnow() {
+        snowpack.clearAll()
+        clearedAt = Date()
+        appWindow?.refresh()
+    }
+    enum SantaAction: String {
+        case send = "Send Santa Now", flying = "Santa’s on the way", full = "Open a gift first"
+    }
+    var santaAction: SantaAction {
+        if visit.requested || visit.flight != nil { return .flying }
+        return visit.gifts.count < Visit.maxGifts ? .send : .full
+    }
+    var canSendSanta: Bool { snowOn && santaAction == .send }
+    func sendSantaSoon() {
+        guard canSendSanta else { return }
+        sendSanta(after: 1)
+    }
     /// Off: asks macOS. On: opens its settings pane (only the user can switch a permission off).
     func preciseDockTapped() {
         if DockInfo.accessAllowed {
@@ -522,7 +610,15 @@ final class Controller: NSObject {
 
 /// The menu runs its own event loop (no frames meanwhile): the candy cane ends and the real pointer
 /// comes back while it's open.
-extension Controller: NSMenuDelegate {
+extension Controller: NSMenuDelegate, NSMenuItemValidation {
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(sendSantaNow) {
+            item.title = santaAction.rawValue
+            return canSendSanta
+        }
+        return true
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         visit.endCane()
         CursorHider.set(hidden: false)

@@ -61,8 +61,11 @@ final class AppWindow: NSObject {
         }
     }
 
-    /// Something changed (from the menu bar, a gift, the 2 s load reading): redraw.
+    /// Something changed (from the menu bar or a gift): redraw.
     func refresh() { model.objectWillChange.send() }
+    func refreshLoad() {
+        if model.pane == .system || model.pane == .access { refresh() }
+    }
 
     private func closed() {
         if let o = closeObserver { NotificationCenter.default.removeObserver(o); closeObserver = nil }
@@ -97,6 +100,7 @@ final class AppModel: ObservableObject {
     unowned let c: Controller
     /// The section shown (kept here: SwiftUI's @State needs macro plugins the command-line tools lack).
     var pane: Pane? = .home { willSet { objectWillChange.send() } }
+    lazy var artwork = GiftArtwork.make()
     var update: Updates.State = .idle { willSet { objectWillChange.send() } }
     func checkForUpdates() {
         update = .checking
@@ -121,148 +125,175 @@ private struct AppView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        let pane = model.pane
+        let pane = model.pane ?? .home
         NavigationSplitView {
             List(selection: Binding(get: { model.pane }, set: { model.pane = $0 })) {
                 Section {
-                    ForEach(Pane.allCases.filter { $0 != .about }) { p in Label(p.title, systemImage: p.symbol).tag(p) }
+                    ForEach(Pane.allCases.filter { $0 != .about }) { p in sidebarItem(p) }
                 } header: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Snowdrift").font(.headline).foregroundStyle(.primary)
-                        Text(model.c.snowOn ? "Snowing · \(["light", "medium", "heavy"][model.c.snowfallChoice])" : "Snow is off")
-                            .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Image(systemName: "snowflake").font(.title2).foregroundStyle(.tint)
+                            .frame(width: 32, height: 32)
+                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Snowdrift").font(.headline).foregroundStyle(.primary)
+                            Text(model.c.snowOn ? "\(model.c.snowfall.title) snow · \(model.c.wind.title)" : "Snow is off")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     .textCase(nil)
                     .padding(.bottom, 8)
                 }
-                Section { Label(Pane.about.title, systemImage: Pane.about.symbol).tag(Pane.about) }
+                Section { sidebarItem(.about) }
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
         } detail: {
             Group {
-                switch pane ?? .home {
-                case .home: HomePane(model: model)
-                case .snow: SnowPane(model: model)
-                case .look: LookPane(model: model)
+                switch pane {
+                case .home, .snow, .look: SnowPane(model: model, pane: pane)
                 case .santa: SantaPane(model: model)
                 case .access: AccessPane(model: model)
                 case .system: SystemPane(model: model)
                 case .about: AboutPane(model: model)
                 }
             }
-            .navigationTitle((pane ?? .home).title)
+            .navigationTitle(pane.title)
         }
+    }
+
+    private func sidebarItem(_ pane: Pane) -> some View {
+        Label { Text(pane.title) } icon: { Image(systemName: pane.symbol).foregroundStyle(Color(nsColor: .labelColor)) }
+            .tag(pane)
     }
 }
 
 // MARK: Panes
 
-private struct HomePane: View {
-    @ObservedObject var model: AppModel
-    var body: some View {
-        let c = model.c
-        Form {
-            Section {
-                SnowPreview(snowing: c.snowOn, density: [0.5, 1, 1.8][c.snowfallChoice], color: c.snowColor,
-                            flakeSize: c.flakeSize, depth: c.pileDepth)
-                    .frame(height: 190)
-                    .overlay(alignment: .topLeading) {
-                        Label(c.snowOn ? "Snowing on your desktop now" : "Snow is off", systemImage: "circle.fill")
-                            .labelStyle(StatusLabel(on: c.snowOn)).padding(12)
-                    }
-                    .listRowInsets(EdgeInsets())
-            }
-            Section {
-                Toggle("Snow", isOn: model.bind(\.snowOn))
-                Picker("Snowfall", selection: model.bind(\.snowfallChoice)) { Text("Light").tag(0); Text("Medium").tag(1); Text("Heavy").tag(2) }
-                    .pickerStyle(.segmented)
-            }
-            Section {
-                LabeledContent("Clear All Snow") { Button("Clear") { c.clearAllSnow() } }
-                LabeledContent("Send Santa Now") { Button("Send") { c.sendSantaSoon() }.disabled(!c.snowOn) }
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
+/// Keep the preview in place as the user switches between the three sets of snow controls.
 private struct SnowPane: View {
     @ObservedObject var model: AppModel
-    var body: some View {
-        Form {
-            Section {
-                Picker("Snowfall", selection: model.bind(\.snowfallChoice)) { Text("Light").tag(0); Text("Medium").tag(1); Text("Heavy").tag(2) }
-                Picker("Wind", selection: model.bind(\.windChoice)) { Text("Calm").tag(0); Text("Breeze").tag(1); Text("Windy").tag(2) }
-            }
-            .pickerStyle(.segmented)
-            Section("Where it settles") {
-                Toggle(isOn: model.bind(\.onWindows)) { Text("On windows"); Text("Piles up on the tops of open windows") }
-                Toggle(isOn: model.bind(\.onDock)) { Text("On the Dock"); Text("Rests on the Dock’s glass") }
-                Toggle(isOn: model.bind(\.onGround)) { Text("At the bottom of the screen"); Text("A drift along the bottom edge") }
-            }
-            Section {
-                Text("Snow pauses by itself while the screen is locked, the displays sleep or the screensaver runs. Low Power Mode halves the frame rate.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
+    let pane: Pane
 
-private struct LookPane: View {
-    @ObservedObject var model: AppModel
     var body: some View {
         let c = model.c
-        Form {
-            Section {
-                SnowPreview(snowing: true, density: 0.8, color: c.snowColor, flakeSize: c.flakeSize, depth: c.pileDepth, shading: c.shading)
-                    .frame(height: 160)
-                    .listRowInsets(EdgeInsets())
-            }
-            Section {
-                LabeledContent("Snow colour") {
-                    HStack(spacing: 14) {
-                        ForEach(Controller.snowColors.indices, id: \.self) { i in
-                            Swatch(index: i, selected: c.snowColor == i) { model.bind(\.snowColor).wrappedValue = i }
+        GeometryReader { geo in
+            Form {
+                Section {
+                    SnowPreview(c, home: pane == .home)
+                        .frame(height: min(256, max(96, geo.size.height - (pane == .home ? 224 : 328))))
+                }
+                if pane == .look {
+                    appearance
+                } else {
+                    Section {
+                        if pane == .home { Toggle("Desktop snow", isOn: model.bind(\.snowOn)) }
+                        Picker("Snowfall", selection: model.bind(\.snowfallChoice)) {
+                            ForEach(Controller.Snowfall.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                        }
+                        if pane == .snow {
+                            Picker("Wind", selection: model.bind(\.windChoice)) {
+                                ForEach(Controller.Wind.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                            }
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if pane == .home {
+                        HStack(spacing: 12) {
+                            Button("Clear All Snow", systemImage: "eraser", action: c.clearAllSnow)
+                            Spacer()
+                            SendSantaButton(model: model)
+                        }
+                        .controlSize(.large)
+                    } else {
+                        Section("Where snow settles") {
+                            Toggle(isOn: model.bind(\.onWindows)) { Label("Window tops", systemImage: "macwindow") }
+                            Toggle(isOn: model.bind(\.onDock)) { Label("Dock", systemImage: "dock.rectangle") }
+                            Toggle(isOn: model.bind(\.onGround)) { Label("Bottom of the screen", systemImage: "desktopcomputer") }
                         }
                     }
                 }
-                Picker("Flake size", selection: model.bind(\.flakeSize)) { Text("Small").tag(0); Text("Medium").tag(1); Text("Large").tag(2) }
-                    .pickerStyle(.segmented)
-                Picker("How deep it piles", selection: model.bind(\.pileDepth)) { Text("Thin").tag(0); Text("Medium").tag(1); Text("Deep").tag(2) }
-                    .pickerStyle(.segmented)
             }
-            Section {
-                Toggle(isOn: model.bind(\.shading)) { Text("Soft shading"); Text("Smooth, lit piles instead of flat ones") }
-                Toggle(isOn: model.bind(\.wobble)) { Text("Wobble"); Text("Snow on a moving window leans and bounces") }
-            }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
+    }
+
+    @ViewBuilder private var appearance: some View {
+        let c = model.c
+        Section {
+            LabeledContent("Snow colour") {
+                HStack(spacing: 12) {
+                    Text(Controller.snowColors[c.snowColor].name).foregroundStyle(.secondary)
+                    ForEach(Controller.snowColors.indices, id: \.self) { i in
+                        Swatch(index: i, selected: c.snowColor == i) { model.bind(\.snowColor).wrappedValue = i }
+                    }
+                }
+            }
+            Picker("Flake size", selection: model.bind(\.flakeSize)) { Text("Small").tag(0); Text("Medium").tag(1); Text("Large").tag(2) }
+            Picker("Pile depth", selection: model.bind(\.pileDepth)) { Text("Thin").tag(0); Text("Medium").tag(1); Text("Deep").tag(2) }
+        }
+        .pickerStyle(.segmented)
+        Section {
+            Toggle("Soft shading on snow piles", isOn: model.bind(\.shading))
+            Toggle("Let snow lean and bounce on moving windows", isOn: model.bind(\.wobble))
+        }
+    }
+}
+
+private struct SendSantaButton: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        let c = model.c
+        Button(c.santaAction.rawValue, systemImage: "gift.fill", action: c.sendSantaSoon)
+            .buttonStyle(.borderedProminent)
+            .disabled(!c.canSendSanta)
+            .help(c.snowOn ? "Send a one-time visit, even if automatic visits are off." : "Turn on desktop snow to send Santa.")
     }
 }
 
 private struct SantaPane: View {
     @ObservedObject var model: AppModel
     var body: some View {
-        let c = model.c, col = c.collection
+        let c = model.c, col = c.collection, art = model.artwork
+        let found = Visit.Surprise.allCases.filter { col.finds[$0.rawValue, default: 0] > 0 }.count
         Form {
             Section {
-                Toggle(isOn: model.bind(\.santaOn)) { Text("Santa visits"); Text("A sleigh crosses the screen and drops a gift") }
-                Picker(selection: model.bind(\.santaOften)) { Text("Rarely").tag(0); Text("Sometimes").tag(1); Text("Often").tag(2) } label: {
-                    Text("How often")
-                    Text(["every 40–90 minutes", "every 20–45 minutes", "every 10–23 minutes"][c.santaOften])
+                Toggle(isOn: model.bind(\.santaOn)) {
+                    HStack(spacing: 12) {
+                        if let sleigh = art.sleigh {
+                            Image(decorative: sleigh, scale: 2).resizable().scaledToFit().frame(height: 48)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Automatic visits").font(.headline)
+                            Text(c.santaOn ? ["Every 40–90 minutes", "Every 20–45 minutes", "Every 10–23 minutes"][c.santaOften] : "Only when you send Santa")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .disabled(!c.santaOn)
-                LabeledContent("Send Santa Now") { Button("Send") { c.sendSantaSoon() }.disabled(!c.snowOn) }
+                Picker("How often", selection: model.bind(\.santaOften)) { Text("Rarely").tag(0); Text("Sometimes").tag(1); Text("Often").tag(2) }
+                    .pickerStyle(.segmented).disabled(!c.santaOn)
+                HStack(spacing: 12) {
+                    Text(c.snowOn ? "Click a gift after it lands to open it." : "Turn on desktop snow for visits.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    SendSantaButton(model: model)
+                }
             }
             Section {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
-                    ForEach(col.finds, id: \.name) { f in GiftCard(name: f.name, count: f.count) }
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(Visit.Surprise.allCases, id: \.self) { s in
+                        GiftCard(surprise: s, image: art.icons[s], count: col.finds[s.rawValue, default: 0])
+                    }
                 }
                 .padding(.vertical, 4)
+                if let encore = col.finds["encore"], encore > 0 {
+                    LabeledContent("Santa’s encore (retired)", value: "×\(encore)").font(.callout).foregroundStyle(.secondary)
+                }
             } header: {
-                HStack { Text("Your collection"); Spacer(); Text("\(col.opened) gift\(col.opened == 1 ? "" : "s") opened").foregroundStyle(.secondary) }
+                HStack {
+                    Text("Your collection")
+                    Spacer()
+                    Text("\(found) of \(Visit.Surprise.allCases.count) found · \(col.opened) gift\(col.opened == 1 ? "" : "s") opened").foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -275,16 +306,16 @@ private struct AccessPane: View {
         let c = model.c
         Form {
             Section {
-                Text("Snowdrift works without any permission. These two make the snow fit exactly. Each only reads what it says, and nothing is saved or sent.")
+                Text("Both permissions are optional. Snowdrift estimates the Dock and window corners until you allow it to measure them. Nothing it reads is saved or sent.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section {
                 Permission(title: "Precise Dock", symbol: "dock.rectangle", permission: "Accessibility", on: DockInfo.accessAllowed,
-                           text: "Reads the Dock’s real size, so the snow fits it whatever you pin, open or minimize. Without it the Dock is estimated from its settings.") { c.preciseDockTapped() }
+                           text: "Follows the Dock’s edges as you pin apps, open them or minimize windows.") { c.preciseDockTapped() }
             }
             Section {
                 Permission(title: "Precise Corners", symbol: "macwindow", permission: "Screen Recording", on: CornerProbe.allowed,
-                           text: "Looks once at each window’s top corner when it first appears, so snow fits apps with bigger or smaller rounding. Without it every window gets the standard corner.") { c.preciseCornersTapped() }
+                           text: "Reads a small area of each window’s top corner once so the snow follows its curve.") { c.preciseCornersTapped() }
             }
         }
         .formStyle(.grouped)
@@ -298,22 +329,27 @@ private struct SystemPane: View {
         Form {
             Section {
                 if c.canLaunchAtLogin {
-                    Toggle(isOn: model.bind(\.launchAtLogin)) { Text("Launch at Login"); Text("Start Snowdrift when you log in") }
+                    Toggle("Launch at Login", isOn: model.bind(\.launchAtLogin))
                 }
-                Toggle(isOn: model.bind(\.showInMenuBar)) { Text("Show in Menu Bar"); Text("The ❄ with quick actions. Hidden, open Snowdrift again from Applications to get here") }
-                Toggle(isOn: model.bind(\.warnBusy)) { Text("Warn When Mac Is Busy"); Text("If the CPU or GPU stays at 85% or more for 10 seconds") }
-                Toggle(isOn: model.bind(\.hideSharing)) { Text("Hide from Screen Sharing"); Text("Snow stays off screenshots and shared screens") }
+                Toggle(isOn: model.bind(\.showInMenuBar)) { Text("Show in Menu Bar"); Text("If hidden, open Snowdrift from Applications to return here.") }
+                Toggle(isOn: model.bind(\.warnBusy)) { Text("Warn When Mac Is Busy"); Text("When CPU or GPU use stays at 85% or higher for 10 seconds.") }
+                Toggle("Hide from Screen Sharing", isOn: model.bind(\.hideSharing))
             }
-            Section("What Snowdrift uses right now") {
-                if let s = c.lastLoad, c.snowOn {
+            Section {
+                if let s = c.lastLoad {
                     HStack(spacing: 12) {
                         Usage(value: String(format: "%.1f%%", s.ownCPU), title: "CPU", note: "of one core")
-                        Usage(value: String(format: "%.1f%%", s.ownGPU), title: "GPU", note: "of the graphics chip")
-                        Usage(value: String(format: "%.0f MB", s.ownMB), title: "Memory", note: "updated every 2 s")
+                        Usage(value: String(format: "%.1f%%", s.ownGPU), title: "GPU", note: "Metal draw time")
+                        Usage(value: String(format: "%.0f MB", s.ownMB), title: "Memory", note: "app footprint")
                     }
                 } else {
-                    Text(c.snowOn ? "Measuring…" : "Nothing while the snow is off.").foregroundStyle(.secondary)
+                    Text("Measuring…").foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("Snowdrift usage · updated every 2 seconds")
+            } footer: {
+                Text("Snow pauses when your Mac locks, the display sleeps or the screen saver starts. Low Power Mode limits snow to 30 fps.")
+                    .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
@@ -323,21 +359,21 @@ private struct SystemPane: View {
 private struct AboutPane: View {
     @ObservedObject var model: AppModel
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
             Text("Snowdrift").font(.title2.bold())
             Text("Version \(Updates.current) · macOS 14 or later")
                 .foregroundStyle(.secondary)
-            Text("Snow that falls over your desktop, piles up on your windows and the Dock, and now and then brings a visit from Santa.")
+            Text("Snow settles on your windows and Dock. Every so often, Santa flies by with a gift.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
             HStack {
-                Button("Check for Updates") { model.checkForUpdates() }
+                Button("Check for Updates", systemImage: "arrow.clockwise") { model.checkForUpdates() }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.update == .checking)
-                Link("GitHub", destination: Updates.repo)
+                Link(destination: Updates.repo) { Label("GitHub", systemImage: "arrow.up.right.square") }
                     .buttonStyle(.bordered)
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
             Group {
                 switch model.update {
                 case .idle: Text("Snowdrift goes online only when you click Check for Updates.")
@@ -345,12 +381,12 @@ private struct AboutPane: View {
                 case .latest: Text("You have the latest version.")
                 case .failed: Text("Couldn’t reach GitHub. Try again later.")
                 case .available(let version, let url):
-                    HStack(spacing: 6) { Text("Snowdrift \(version) is available."); Link("Download", destination: url) }
+                    HStack(spacing: 8) { Text("Snowdrift \(version) is available."); Link("Download", destination: url) }
                 }
             }
-            .font(.callout).foregroundStyle(.secondary)
+            .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
-        .padding(40)
+        .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -388,16 +424,6 @@ enum Updates {
 
 // MARK: Pieces
 
-private struct StatusLabel: LabelStyle {
-    let on: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 6) {
-            configuration.icon.font(.system(size: 7)).foregroundStyle(on ? Color.green : Color.gray)
-            configuration.title.font(.callout.weight(.medium)).foregroundStyle(.white)
-        }
-    }
-}
-
 private struct Swatch: View {
     let index: Int, selected: Bool, pick: () -> Void
     var body: some View {
@@ -406,7 +432,7 @@ private struct Swatch: View {
             Circle().fill(Color(red: Double(c.rgb.x), green: Double(c.rgb.y), blue: Double(c.rgb.z)))
                 .overlay(Circle().strokeBorder(.quaternary))
                 .frame(width: 24, height: 24)
-                .padding(3)
+                .padding(4)
                 .overlay(Circle().strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2))
         }
         .buttonStyle(.plain)
@@ -416,41 +442,21 @@ private struct Swatch: View {
     }
 }
 
-private struct GiftCard: View {
-    let name: String, count: Int
-    var body: some View {
-        VStack(spacing: 6) {
-            Text(count > 0 ? "×\(count)" : "?")
-                .font(.headline)
-                .foregroundStyle(count > 0 ? .white : .secondary)
-                .frame(width: 42, height: 42)
-                .background(Circle().fill(count > 0 ? Color(red: 0.78, green: 0.2, blue: 0.24) : Color.secondary.opacity(0.15)))
-            Text(name).font(.caption.weight(.medium)).multilineTextAlignment(.center).lineLimit(2)
-                .frame(height: 30, alignment: .center).padding(.horizontal, 4)
-            Text(count > 0 ? "found" : "not found yet").font(.caption2).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10).strokeBorder(count > 0 ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.tertiary),
-                                                                   style: StrokeStyle(lineWidth: 1, dash: count > 0 ? [] : [4, 3])))
-    }
-}
-
 private struct Permission: View {
     let title: String, symbol: String, permission: String, on: Bool, text: String, action: () -> Void
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: 12) {
             Image(systemName: symbol).font(.title2).foregroundStyle(Color.accentColor).frame(width: 32)
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(title).font(.headline)
                     Text(on ? "On" : "Off").font(.caption.bold())
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Capsule().fill(on ? Color.green.opacity(0.18) : Color.secondary.opacity(0.15)))
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(on ? Color.green.opacity(0.16) : Color.secondary.opacity(0.12)))
                         .foregroundStyle(on ? Color.green : Color.secondary)
                 }
                 Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text("Uses macOS’s \(permission) permission").font(.caption).foregroundStyle(.secondary)
+                Text("Permission: \(permission)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             Button(on ? "Open Settings…" : "Allow…", action: action)
@@ -464,67 +470,13 @@ private struct Permission: View {
 private struct Usage: View {
     let value: String, title: String, note: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             Text(value).font(.title2.bold()).monospacedDigit()
             Text(note).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
-    }
-}
-
-/// A small live picture of the snow with the current settings: two windows with piles and falling
-/// flakes. Drawn at 30 fps only while it's on screen in the open window.
-private struct SnowPreview: View {
-    let snowing: Bool, density: Double, color: Int, flakeSize: Int, depth: Int
-    var shading = true
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !snowing)) { tl in
-            Canvas { ctx, size in draw(&ctx, size, t: tl.date.timeIntervalSinceReferenceDate) }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .accessibilityHidden(true)
-    }
-
-    /// One frame (split out of `body`: the compiler type-checks it much faster this way).
-    private func draw(_ ctx: inout GraphicsContext, _ size: CGSize, t: Double) {
-        let rgb = Controller.snowColors[color].rgb
-        let snow = Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))
-        let scale: Double = [0.7, 1, 1.5][flakeSize], pile: Double = [4.0, 8, 13][depth]
-        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.13, green: 0.19, blue: 0.31)))
-        let windows = [CGRect(x: size.width * 0.08, y: size.height * 0.42, width: size.width * 0.42, height: size.height * 0.7),
-                       CGRect(x: size.width * 0.58, y: size.height * 0.6, width: size.width * 0.32, height: size.height * 0.6)]
-        for (i, w) in windows.enumerated() {
-            let k = Double(i)
-            let body = Color(red: 0.23 + 0.04 * k, green: 0.32 + 0.04 * k, blue: 0.5 + 0.05 * k)
-            ctx.fill(Path(roundedRect: w, cornerRadius: 8), with: .color(body))
-            // A lumpy mound: full height in the middle, thinning out over the corners.
-            var mound = Path()
-            let x0 = w.minX + 4, x1 = w.maxX - 4, steps = 48
-            mound.move(to: CGPoint(x: x0, y: w.minY + 2))
-            for k in 0...steps {
-                let x = x0 + (x1 - x0) * Double(k) / Double(steps)
-                let edge = min(1, min(x - x0, x1 - x) / 14)
-                let lump = 0.8 + 0.2 * sin(x / 7 + Double(i) * 2) * sin(x / 17)
-                mound.addLine(to: CGPoint(x: x, y: w.minY - pile * edge * lump))
-            }
-            mound.addLine(to: CGPoint(x: x1, y: w.minY + 2))
-            mound.closeSubpath()
-            let shaded = GraphicsContext.Shading.linearGradient(Gradient(colors: [snow, snow.opacity(0.82)]),
-                                                                 startPoint: CGPoint(x: 0, y: w.minY - pile), endPoint: CGPoint(x: 0, y: w.minY + 2))
-            ctx.fill(mound, with: shading ? shaded : .color(snow))
-        }
-        guard snowing else { return }
-        let n = Int(40 * density)
-        for i in 0..<n {
-            let r = sin(Double(i) * 12.9898) * 43758.5453, fx = r - r.rounded(.down)
-            let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
-            let y = (t * speed + Double(i) * 37).truncatingRemainder(dividingBy: size.height + 10) - 5
-            let x = fx * size.width + sin(t * 0.8 + Double(i)) * 4
-            ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: d, height: d)), with: .color(snow.opacity(0.9)))
-        }
+        .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.5)))
     }
 }

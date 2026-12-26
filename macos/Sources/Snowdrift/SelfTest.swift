@@ -4,7 +4,7 @@ import QuartzCore
 /// motion recorded on a real Mac. Returns the failures (empty = all good).
 @MainActor
 func selfTest(_ snowpack: Snowpack) -> [String] {
-    var fail: [String] = []
+    var fail = checkFramePacing()
     let win = Surface(key: .window(999_999), x: 100, y: 500, width: 200, height: 300, depth: 0.5,
                       dropsAtEdges: true, maxHeight: Physics.windowMax)
     let ground = Surface(key: .ground(99), x: 0, y: 900, width: 100, height: 0, depth: 0.95,
@@ -228,6 +228,15 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     if !original.isEmpty {
         snowpack.frame(now: CACurrentMediaTime() + 4)
         if hasGround() != (true, true) { fail.append("settle: no ground to start with") }
+        let pile = snowpack.piles[.ground(0)]
+        var changed = original
+        changed[0].maxFPS = original[0].maxFPS == 75 ? 60 : 75
+        snowpack.updateScreenMetrics(changed)
+        snowpack.frame(now: CACurrentMediaTime() + 4.5)
+        if snowpack.screens[0].maxFPS != changed[0].maxFPS || snowpack.piles[.ground(0)] !== pile {
+            fail.append("displays: changing only the refresh rate lost snow or left a stale rate")
+        }
+        snowpack.updateScreenMetrics(original)
         snowpack.setSettle(windows: true, dock: true, ground: false)
         snowpack.frame(now: CACurrentMediaTime() + 5)
         if hasGround() != (false, false) { fail.append("settle: ground still there when turned off \(hasGround())") }
@@ -276,5 +285,104 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
         if (0.55...0.7).contains(st) { lands += 1; if angle <= 0 { wrong += 1 } }
     }
     if climbs == 0 || lands == 0 || wrong > 0 { fail.append("stride: body tilt wrong in \(wrong) of \(climbs + lands) samples") }
+    fail += checkGifts(snowpack)
+    return fail
+}
+
+/// Manual visits still work with automatic visits and every settling switch off. Exercise the
+/// actual landing, click, collection callback and surprise without creating any windows or hiding the cursor.
+@MainActor private func checkGifts(_ sp: Snowpack) -> [String] {
+    var fail: [String] = []
+    let screen = ScreenInfo(frame: CGRect(x: 0, y: 0, width: 800, height: 480), menuBar: 24, dockThickness: 0)
+    sp.resetScreens([screen])
+    sp.setSettle(windows: false, dock: false, ground: false)
+    sp.frame(now: CACurrentMediaTime() + 10)
+    if !sp.surfaces.isEmpty || !sp.maps[0].suffix(Physics.mapSize).allSatisfy({ $0 == 480 }) {
+        fail.append("settle: flakes should fall to the screen edge with all piles off")
+    }
+    if Visit.Surprise.allCases.reduce(0, { $0 + $1.chance }) != 100 { fail.append("gifts: odds do not add up to 100%") }
+    for surprise in Visit.Surprise.allCases {
+        let visit = Visit()
+        visit.enabled = false
+        visit.forcedSurprise = surprise
+        var opened: [Visit.Surprise] = []
+        visit.onSurprise = { opened.append($0) }
+        visit.sendNow(at: 1)
+        var t = 0.0
+        while t < 20 && visit.clickable.isEmpty {
+            t += 1.0 / 30
+            visit.frame(now: t, snowpack: sp, wind: 24)
+        }
+        guard let gift = visit.clickable.first else { fail.append("gifts: \(surprise) never landed"); continue }
+        visit.open(gift.id)
+        visit.open(gift.id)
+        let start = t + 0.05
+        var items: [Visit.Item] = []
+        func sample(_ age: Double) {
+            visit.frame(now: start + age, snowpack: sp, wind: 24)
+            visit.items(into: &items)
+        }
+        sample(0)
+        if opened != [surprise] || !visit.clickable.isEmpty { fail.append("gifts: \(surprise) didn't open exactly once") }
+        switch surprise {
+        case .snowman, .snowball:
+            sample(3)
+            sample(3.1)
+            if visit.resting.count != 1 || visit.snowmen.first?.p.y != 480 { fail.append("gifts: \(surprise) lost its footing") }
+        case .blizzard:
+            sample(3)
+            if visit.blizzard != 1 { fail.append("gifts: no blizzard") }
+            sample(Visit.blizzardTime + 1)
+            if visit.blizzard != 0 { fail.append("gifts: blizzard didn't end") }
+        case .wish:
+            sample(5)
+            if !items.contains(where: { if case .caption = $0 { return true }; return false }) { fail.append("gifts: no wish caption") }
+        case .cane:
+            for age in [0, 0.15, 1, Visit.caneTime - 0.25, Visit.caneTime + 1] {
+                if age > 0 { sample(age) }
+                let hides = items.contains { if case .sprite(let s) = $0 { return s.replacesPointer }; return false }
+                if hides != (age == 1 && visit.caneHotspot != .zero) { fail.append("cane: wrong cursor at \(age) s") }
+            }
+        }
+    }
+    return fail
+}
+
+/// Simulate display callbacks, including a fractional refresh clock, without requiring the panels.
+private func checkFramePacing() -> [String] {
+    var fail: [String] = []
+    for (hz, requested, expected) in [(30, 60, 30), (60, 120, 60), (60, 24, 24), (75, 60, 60), (75, 30, 30),
+                                       (90, 60, 60), (120, 60, 60), (144, 60, 60), (165, 120, 120), (240, 120, 120)] {
+        var pacer = FramePacer(requested: requested, display: hz)
+        let driver = pacer.driver
+        if hz % driver != 0 || (hz % expected == 0 && driver != expected) {
+            fail.append("fps: unsuitable \(driver) Hz driver for \(requested) fps on \(hz) Hz")
+        }
+        var draws = 0, previous = -1
+        for tick in 0..<(driver * 10) where pacer.shouldDraw(at: 1000 + Double(tick) / Double(driver)) {
+            // The gaps must be either side of the ideal interval: e.g. 2 or 3 refreshes at 144/60.
+            if previous >= 0 && abs(Double(tick - previous) - Double(driver) / Double(expected)) >= 1 {
+                fail.append("fps: uneven spacing on \(hz) Hz at tick \(tick)")
+                break
+            }
+            previous = tick
+            draws += 1
+        }
+        if draws != 10 * expected { fail.append("fps: \(hz) Hz at \(requested) fps drew \(draws) frames in 10 s") }
+    }
+    var variable = FramePacer(requested: 60, display: 144)
+    var draws = 0, time = 0.0
+    while time < 20 {
+        if variable.shouldDraw(at: time) { draws += 1 }
+        time += time < 10 ? 1.001 / 144 : 1.0 / 90
+    }
+    if abs(draws - 1200) > 1 { fail.append("fps: variable refresh drifted to \(draws) frames in 20 s") }
+    if !variable.shouldDraw(at: 3600) || variable.shouldDraw(at: 3600.001) { fail.append("fps: burst after sleep") }
+    if FramePacer(requested: 60, display: 120, boosted: true).target != 120 ||
+        FramePacer(requested: 60, display: 120, lowPower: true, boosted: true).target != 30 ||
+        FramePacer(requested: 24, display: 75, lowPower: true).target != 24 ||
+        FramePacer(requested: 60, display: 0).target != 60 {
+        fail.append("fps: power, system motion or unknown refresh rate handled incorrectly")
+    }
     return fail
 }

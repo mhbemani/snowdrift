@@ -5,10 +5,16 @@ import os
 /// GPU time Snowdrift's own drawing took, added up from each frame's command buffer (Metal reports
 /// when the GPU started and finished it). Written from Metal's completion thread, read on main.
 final class GPUMeter: Sendable {
-    private let busy = OSAllocatedUnfairLock(initialState: 0.0)
-    func add(_ seconds: Double) { if seconds > 0, seconds < 1 { busy.withLock { $0 += seconds } } }
-    /// The GPU seconds since the last call.
-    func take() -> Double { busy.withLock { let s = $0; $0 = 0; return s } }
+    struct Totals { var seconds = 0.0, frames: [Int: Int] = [:] }
+    private let totals = OSAllocatedUnfairLock(initialState: Totals())
+    func add(_ seconds: Double, screen: Int) {
+        totals.withLock {
+            if seconds > 0, seconds < 1 { $0.seconds += seconds }
+            $0.frames[screen, default: 0] += 1
+        }
+    }
+    // The busy notice and --bench can read the same counters over different intervals.
+    func snapshot() -> Totals { totals.withLock { $0 } }
 }
 
 /// Every 2 s: how busy the whole Mac is (CPU of all cores, the GPU's own utilization figure) and what
@@ -26,6 +32,7 @@ final class LoadWatch {
     private let meter: GPUMeter
     private var lastTicks: (busy: UInt64, total: UInt64)?
     private var lastOwnCPU: Double?
+    private var lastGPU = 0.0
     private var lastTime = CACurrentMediaTime()
 
     init(meter: GPUMeter) { self.meter = meter }
@@ -34,11 +41,11 @@ final class LoadWatch {
     func sample() -> Sample? {
         let now = CACurrentMediaTime(), dt = max(0.001, now - lastTime)
         lastTime = now
-        let ticks = Self.hostTicks(), own = Self.ownCPUSeconds(), gpu = meter.take()
-        defer { lastTicks = ticks; lastOwnCPU = own }
+        let ticks = Self.hostTicks(), own = Self.ownCPUSeconds(), gpu = meter.snapshot().seconds
+        defer { lastTicks = ticks; lastOwnCPU = own; lastGPU = gpu }
         guard let t = ticks, let lt = lastTicks, let lo = lastOwnCPU, t.total > lt.total else { return nil }
         return Sample(systemCPU: Double(t.busy - lt.busy) / Double(t.total - lt.total) * 100,
-                      systemGPU: Self.systemGPU(), ownCPU: (own - lo) / dt * 100, ownGPU: gpu / dt * 100, ownMB: Self.footprintMB())
+                      systemGPU: Self.systemGPU(), ownCPU: (own - lo) / dt * 100, ownGPU: (gpu - lastGPU) / dt * 100, ownMB: Self.footprintMB().current)
     }
 
     private static func hostTicks() -> (busy: UInt64, total: UInt64)? {
@@ -52,7 +59,7 @@ final class LoadWatch {
         return (user + sys + nice, user + sys + idle + nice)
     }
 
-    private static func ownCPUSeconds() -> Double {
+    static func ownCPUSeconds() -> Double {
         var u = rusage()
         getrusage(RUSAGE_SELF, &u)
         func s(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1e6 }
@@ -77,13 +84,14 @@ final class LoadWatch {
         return best
     }
 
-    private static func footprintMB() -> Double {
+    static func footprintMB() -> (current: Double, peak: Double) {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
         let r = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
         }
-        return r == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
+        guard r == KERN_SUCCESS else { return (0, 0) }
+        return (Double(info.phys_footprint) / 1_048_576, Double(info.ledger_phys_footprint_peak) / 1_048_576)
     }
 }
 

@@ -20,9 +20,12 @@ final class Snowpack {
 
     private(set) var screens: [ScreenInfo]
     private(set) var surfaces: [Surface] = []
+    // Reused by buildSurfaces. Swapping the arrays keeps the previous frame alive for the
+    // geometry comparison without making the new frame copy-on-write.
+    private var surfaceScratch: [Surface] = []
     private(set) var piles: [SurfaceKey: Pile] = [:]
     /// Windows' measured corners (Precise Corners), by window.
-    var cornerProfiles: [CGWindowID: [Float]] = [:]
+    var cornerProfiles: [CGWindowID: [Float]] = [:] { didSet { surfacesDirty = true; mapsDirty = true } }
     private(set) var clumps: [Clump] = []
     private(set) var dockRect: CGRect?
     /// Screens with an app in full screen (no Santa visits there).
@@ -46,6 +49,8 @@ final class Snowpack {
     /// Until then a window is being moved by the system (the renderers draw at the display's top rate).
     private(set) var systemMotionUntil: CFTimeInterval = 0
     private var mapsDirty = true
+    private var surfacesDirty = true
+    private var lastSurfaceSampled: CFTimeInterval = -1
     private var lastMouse: SIMD2<Float>?
     private var mouseWasDown = false
 
@@ -54,12 +59,13 @@ final class Snowpack {
 
     /// The app's settings: where snow settles, how deep it piles, whether window snow wobbles.
     private(set) var settle = (windows: true, dock: true, ground: true)
-    var depthScale: Float = 1
+    var depthScale: Float = 1 { didSet { surfacesDirty = true } }
     var wobble = true
 
     /// Snow stops settling somewhere: what lies there falls off as lumps; turned back on, it collects anew.
     func setSettle(windows: Bool, dock: Bool, ground: Bool) {
         settle = (windows, dock, ground)
+        surfacesDirty = true
         if !windows { parked.removeAll() }
         for (key, p) in piles {
             let on: Bool
@@ -90,18 +96,19 @@ final class Snowpack {
 
     // MARK: Screens and settings
 
-    func dockChanged() { dockRect = dock.platter(on: screens); mapsDirty = true }
+    func dockChanged() { dockRect = dock.platter(on: screens); mapsDirty = true; surfacesDirty = true }
 
     func setLandingRate(_ rate: Float, screen i: Int) {
         if screens.indices.contains(i) { screens[i].landingRate = rate }
     }
 
-    /// Menu bar / Dock sizes changed on the same displays.
+    /// Menu bar / Dock sizes or refresh rates changed on the same displays.
     func updateScreenMetrics(_ new: [ScreenInfo]) {
         guard new.count == screens.count else { return resetScreens(new) }
         for i in screens.indices {
             screens[i].menuBar = new[i].menuBar
             screens[i].dockThickness = new[i].dockThickness
+            screens[i].maxFPS = new[i].maxFPS
         }
         dockChanged()
     }
@@ -115,7 +122,7 @@ final class Snowpack {
         maps = screens.map { _ in Array(repeating: 0, count: 2 * Physics.mapSize) }
         owner = screens.map { _ in Array(repeating: -1, count: Physics.mapSize) }
         for key in piles.keys { if case .window = key { continue }; piles[key] = nil; lastSurfaces[key] = nil }
-        surfaces = []; mapSurfaces = []
+        surfaces = []; mapSurfaces = []; surfacesDirty = true; lastSurfaceSampled = -1
         dockRect = dock.platter(on: screens)
         mapsDirty = true
     }
@@ -143,8 +150,13 @@ final class Snowpack {
         mouseWasDown = mouseDown
 
         let (windows, sampled) = tracker.snapshot()
-        buildSurfaces(windows: windows, sampled: sampled, now: now)
-        syncPiles()
+        let movingWindow = windows.contains { abs($0.velocity.dx) + abs($0.velocity.dy) > 1 }
+        if surfacesDirty || sampled != lastSurfaceSampled || movingWindow {
+            buildSurfaces(windows: windows, sampled: sampled, now: now)
+            syncPiles()
+            lastSurfaceSampled = sampled
+            surfacesDirty = false
+        }
         pruneParked(now)
         if mouseDown { lastMouseDown = now }
         moveWindowSnow(fdt, now: now)
@@ -167,8 +179,9 @@ final class Snowpack {
 
     private func buildSurfaces(windows: [TrackedWindow], sampled: CFTimeInterval, now: CFTimeInterval) {
         let ahead = min(now - sampled, 0.1) + lead
-        var next: [Surface] = []
-        next.reserveCapacity(windows.count + screens.count + 1)
+        swap(&surfaces, &surfaceScratch)
+        surfaces.removeAll(keepingCapacity: true)
+        surfaces.reserveCapacity(windows.count + screens.count + 1)
         let n = Float(max(windows.count, 1))
         // An app in full screen has a window spanning the screen's width from the menu bar line (or
         // the very top) down to the bottom edge, i.e. over the Dock's area. With the Dock showing, no
@@ -199,23 +212,19 @@ final class Snowpack {
             let profile = cornerProfiles[w.id] ?? Self.standardCorner
             let cut = Self.along(profile, share: Physics.cornerSnowShare)
             guard f.width > CGFloat(2 * cut) + 8 else { continue }
-            next.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
+            surfaces.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
                                 depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax * depthScale,
                                 profile: profile, cornerOffset: cut, body: f, bodyRadius: profile.first ?? 0,
                                 vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
         }
         if settle.dock, let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
-            next.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
+            surfaces.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
                                 dropsAtEdges: true, maxHeight: Physics.dockMax * depthScale, radius: dock.cornerRadius(on: screens)))
         }
-        for (i, s) in screens.enumerated() where settle.ground {
-            next.append(Surface(key: .ground(i), x: s.frame.minX, y: s.frame.maxY, width: s.frame.width, height: 0,
-                                depth: 0.95, dropsAtEdges: false, maxHeight: Physics.groundMax * depthScale))
-        }
-        if next.count != surfaces.count || zip(next, surfaces).contains(where: { $0.key != $1.key || $0.x != $1.x || $0.y != $1.y || $0.width != $1.width }) {
+        for i in screens.indices where settle.ground { surfaces.append(screenBottom(i)) }
+        if surfaces.count != surfaceScratch.count || zip(surfaces, surfaceScratch).contains(where: { $0.key != $1.key || $0.x != $1.x || $0.y != $1.y || $0.width != $1.width }) {
             mapsDirty = true
         }
-        surfaces = next
     }
 
     private func syncPiles() {
@@ -376,47 +385,49 @@ final class Snowpack {
         guard let prev = lastMouse, abs(m.x - prev.x) > 0.01 else { return }
         let r = Physics.plowRadius
 
-        // Front to back: the Dock, then windows, then the ground. A window or the Dock under the
-        // cursor hides any snow behind it, so stop there.
-        let order = surfaces.filter { $0.key == .dock } + surfaces.filter { $0.key != .dock }
-        for s in order {
-            let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
-            let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the pointer over a window hides what's behind
-            if s.height > 0 && b.contains(CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))) { return }
-            guard m.x + r >= sx, m.x - r < sx + w, let p = piles[s.key] else { continue }
-            guard m.y - r <= sy - p.lift else { continue }            // the circle reaches above the base
-            let before = debugLog ? p.h : []
-            guard let result = p.plow(on: s, fromX: prev.x, fromY: prev.y, toX: m.x, toY: m.y) else { continue }
-            if debugLog {                                           // --log: which way the push moved the snow
-                func centre(_ h: [Float]) -> Float { h.indices.reduce(0) { $0 + Float($1) * h[$1] } / max(0.001, h.reduce(0, +)) }
-                let changed = p.h.indices.filter { abs(p.h[$0] - before[$0]) > 0.001 }
-                let x0 = Float(s.x)
-                log(String(format: "push %@: pointer (%.0f,%.0f)→(%.0f,%.0f), snow top %.0f; changed x %.0f…%.0f; snow's centre moved %+.1f pt",
-                           "\(s.key)", prev.x, prev.y, m.x, m.y, sy - p.lift - (p.h.max() ?? 0),
-                           x0 + Float(changed.first ?? 0) * Physics.colW, x0 + Float(changed.last ?? 0) * Physics.colW,
-                           (centre(p.h) - centre(before)) * Physics.colW))
-            }
-            mapsDirty = true
-            // A fast push throws powder up ahead of the pointer (a slow one just piles it). Drawing
-            // only: the puffs carry no snow, so the push still keeps every bit of it.
-            let speed = abs(m.x - prev.x) / max(dt, 0.001), dir: Float = m.x > prev.x ? 1 : -1
-            if speed > 120, let top = snowTop(s.key, x: m.x + dir * r * 0.8) {
-                for _ in 0..<min(3, Int(speed / 250) + 1) {
-                    addClump(x: m.x + dir * r * 0.8 + Float.random(in: -3...3), y: top - 2,
-                             vx: dir * speed * 0.35 + Float.random(in: -40...40), vy: -Float.random(in: 60...140) - speed * 0.15,
-                             mass: 0, gk: Float.random(in: 0.8...1.2))
+        // Front to back: the Dock, then windows, then the ground. Keep this as two passes instead of
+        // making filtered arrays on every frame. A window or the Dock under the cursor hides snow behind it.
+        for pass in 0..<2 {
+            for s in surfaces {
+                if (s.key == .dock) != (pass == 0) { continue }
+                let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
+                let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the pointer over a window hides what's behind
+                if s.height > 0 && b.contains(CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))) { return }
+                guard m.x + r >= sx, m.x - r < sx + w, let p = piles[s.key] else { continue }
+                guard m.y - r <= sy - p.lift else { continue }            // the circle reaches above the base
+                let before = debugLog ? p.h : []
+                guard let result = p.plow(on: s, fromX: prev.x, fromY: prev.y, toX: m.x, toY: m.y) else { continue }
+                if debugLog {                                           // --log: which way the push moved the snow
+                    func centre(_ h: [Float]) -> Float { h.indices.reduce(0) { $0 + Float($1) * h[$1] } / max(0.001, h.reduce(0, +)) }
+                    let changed = p.h.indices.filter { abs(p.h[$0] - before[$0]) > 0.001 }
+                    let x0 = Float(s.x)
+                    log(String(format: "push %@: pointer (%.0f,%.0f)→(%.0f,%.0f), snow top %.0f; changed x %.0f…%.0f; snow's centre moved %+.1f pt",
+                               "\(s.key)", prev.x, prev.y, m.x, m.y, sy - p.lift - (p.h.max() ?? 0),
+                               x0 + Float(changed.first ?? 0) * Physics.colW, x0 + Float(changed.last ?? 0) * Physics.colW,
+                               (centre(p.h) - centre(before)) * Physics.colW))
                 }
-            }
-            if result.spill > 0 {                                   // pushed off an end: lumps keep some swing
-                let vx = max(-300, min(300, (m.x - prev.x) / max(dt, 0.001) * 0.6))
-                let lumps = min(6, max(1, Int(result.spill / (2 * Physics.clumpMass))))
-                for _ in 0..<lumps {
-                    addClump(x: result.rightEnd ? sx + w + 2 : sx - 2, y: sy - p.lift - 3,
-                             vx: vx + Float.random(in: -30...30), vy: Float.random(in: -40 ... -10),
-                             mass: result.spill / Float(lumps), gk: Float.random(in: 0.75...1.25))
+                mapsDirty = true
+                // A fast push throws powder up ahead of the pointer (a slow one just piles it). Drawing
+                // only: the puffs carry no snow, so the push still keeps every bit of it.
+                let speed = abs(m.x - prev.x) / max(dt, 0.001), dir: Float = m.x > prev.x ? 1 : -1
+                if speed > 120, let top = snowTop(s.key, x: m.x + dir * r * 0.8) {
+                    for _ in 0..<min(3, Int(speed / 250) + 1) {
+                        addClump(x: m.x + dir * r * 0.8 + Float.random(in: -3...3), y: top - 2,
+                                 vx: dir * speed * 0.35 + Float.random(in: -40...40), vy: -Float.random(in: 60...140) - speed * 0.15,
+                                 mass: 0, gk: Float.random(in: 0.8...1.2))
+                    }
                 }
+                if result.spill > 0 {                                   // pushed off an end: lumps keep some swing
+                    let vx = max(-300, min(300, (m.x - prev.x) / max(dt, 0.001) * 0.6))
+                    let lumps = min(6, max(1, Int(result.spill / (2 * Physics.clumpMass))))
+                    for _ in 0..<lumps {
+                        addClump(x: result.rightEnd ? sx + w + 2 : sx - 2, y: sy - p.lift - 3,
+                                 vx: vx + Float.random(in: -30...30), vy: Float.random(in: -40 ... -10),
+                                 mass: result.spill / Float(lumps), gk: Float.random(in: 0.75...1.25))
+                    }
+                }
+                return
             }
-            return
         }
     }
 
@@ -529,6 +540,19 @@ final class Snowpack {
 
     // MARK: Queries (Santa's gifts)
 
+    /// A bare screen edge can still hold a gift or snowman. Keep it out of the snow simulation
+    /// and its landing maps when the user turns off accumulation at the bottom.
+    func screenBottom(_ i: Int) -> Surface {
+        let frame = screens[i].frame
+        return Surface(key: .ground(i), x: frame.minX, y: frame.maxY, width: frame.width, height: 0,
+                       depth: 0.95, dropsAtEdges: false, maxHeight: Physics.groundMax * depthScale)
+    }
+
+    func visitSurface(_ key: SurfaceKey) -> Surface? {
+        if case .ground(let i) = key, !settle.ground, screens.indices.contains(i) { return screenBottom(i) }
+        return surfaces.first { $0.key == key }
+    }
+
     /// Global x stretches on screen `si` where `key`'s top is the first thing falling snow reaches (not
     /// under another window): read off the flakes' landing map, so snow and gifts agree on what's exposed.
     func exposedSpans(_ key: SurfaceKey, screen si: Int) -> [ClosedRange<Float>] {
@@ -548,9 +572,11 @@ final class Snowpack {
     /// The snow's top (global y) on surface `key` at global x, or nil if that surface is gone or x is
     /// off its ends.
     func snowTop(_ key: SurfaceKey, x: Float) -> Float? {
-        guard let s = surfaces.first(where: { $0.key == key }), let p = piles[key], !p.h.isEmpty else { return nil }
+        guard let s = visitSurface(key) else { return nil }
         let lx = x - Float(s.x)
         guard lx >= 0, lx < Float(s.width) else { return nil }
+        if case .ground = key, !settle.ground { return Float(s.y) }
+        guard let p = piles[key], !p.h.isEmpty else { return nil }
         let col = min(p.h.count - 1, Int(lx / Physics.colW))
         return Float(s.y) + s.drop(column: col) - p.lift - p.h[col]
     }
@@ -562,7 +588,13 @@ final class Snowpack {
         for (si, s) in screens.enumerated() {
             let step = Float(s.frame.width) / Float(Physics.mapSize)
             let left = Float(s.frame.minX), top = Float(s.frame.minY)
-            for j in 0..<Physics.mapSize { maps[si][j] = .infinity; owner[si][j] = -1 }
+            for j in 0..<Physics.mapSize {
+                maps[si][j] = .infinity
+                // All flakes fade at this line, even with no pile. Don't leave zero (invisible
+                // flakes at launch) or the height of a pile that was just switched off.
+                maps[si][Physics.mapSize + j] = Float(s.frame.height)
+                owner[si][j] = -1
+            }
             for (k, surf) in surfaces.enumerated() {
                 if case .ground(let g) = surf.key, g != si { continue }
                 guard let p = piles[surf.key] else { continue }

@@ -20,6 +20,32 @@ private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, s
 
 enum GPUError: Error { case unavailable(String) }
 
+/// MTKView usually rounds to a divisor of the refresh rate (60 requested on 75 Hz can become 37.5).
+/// Use native pacing when it fits; otherwise pick the nearest refresh to each deadline on this screen.
+struct FramePacer {
+    let target: Int
+    let driver: Int
+    private var next: CFTimeInterval?
+
+    init(requested: Int, display: Int, lowPower: Bool = false, boosted: Bool = false) {
+        let maximum = display > 0 ? display : max(1, requested)  // no useful refresh information yet
+        let normal = min(max(1, requested), maximum)
+        target = lowPower ? min(30, normal) : (boosted ? maximum : normal)
+        driver = maximum % target == 0 ? target : maximum
+    }
+
+    mutating func shouldDraw(at now: CFTimeInterval) -> Bool {
+        guard driver != target else { return true }
+        let interval = 1.0 / Double(target)
+        let deadline = next ?? now
+        guard now + 0.5 / Double(driver) >= deadline else { return false }
+        // Keep the fractional remainder across refreshes. After a stall or sleep, start fresh
+        // instead of replaying missed frames. Use elapsed time even if the display varies its rate.
+        next = (now - deadline >= interval ? now : deadline) + interval
+        return true
+    }
+}
+
 /// Everything on the GPU that every screen shares: the compiled shaders, pipelines and depth
 /// states. Built once (compiling the shaders takes ~100 ms), not once per display.
 @MainActor
@@ -81,6 +107,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
     private let snowpack: Snowpack
     private let screenIndex: Int
     private let tracker: WindowTracker          // only for --debug outlines
+    var pacer: FramePacer
     /// Landing flakes per second reaching the ground line on this screen (feeds pile growth).
     private(set) var landingRate: Float
 
@@ -106,13 +133,14 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
     private var rects: [SIMD4<Float>] = []
 
     init(gpu: GPU, size: CGSize, screenIndex: Int, snowpack: Snowpack, tracker: WindowTracker,
-         density: Float, wind: Float) throws {
+         density: Float, wind: Float, pacer: FramePacer) throws {
         self.gpu = gpu
         (flakes, landed, count, landingRate) = try Self.makeFlakes(device: gpu.device, size: size, density: density)
         uniforms = Uniforms(viewSize: [Float(size.width), Float(size.height)], time: 0, wind: wind, dt: 1.0 / 60)
         self.snowpack = snowpack
         self.screenIndex = screenIndex
         self.tracker = tracker
+        self.pacer = pacer
         super.init()
     }
 
@@ -222,6 +250,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         let now = CACurrentMediaTime()
+        guard pacer.shouldDraw(at: now) else { return }
         snowpack.frame(now: now)
         guard screenIndex < snowpack.screens.count else { return }        // displays just changed
 
@@ -311,8 +340,9 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         if let rect = gpu.rectPipeline { drawOutlines(enc, rect, screen: screen) }
         enc.endEncoding()
         cmd.present(drawable)
-        let meter = gpu.meter
-        cmd.addCompletedHandler { cb in meter.add(cb.gpuEndTime - cb.gpuStartTime) }
+        cmd.addCompletedHandler { [meter = gpu.meter, screenIndex] cb in
+            if cb.status == .completed { meter.add(cb.gpuEndTime - cb.gpuStartTime, screen: screenIndex) }
+        }
         cmd.commit()
     }
 

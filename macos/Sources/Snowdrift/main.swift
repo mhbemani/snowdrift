@@ -1,6 +1,7 @@
 // Snowdrift: click-through overlay on every screen with Metal-drawn snow that piles up.
 // Run: swift run -c release Snowdrift [options]
 //   --seconds N   auto-quit after N seconds (safety net for test runs)
+//   --bench S     measure the live desktop for S seconds after 3 s of warm-up, report and quit
 //   --fps F       frame rate cap, 1–120 (default 60)
 //   --lead L      predict window positions L frames ahead to hide overlay lag, 0–5 (default 1)
 //   --snowrate R  pile growth speed multiplier, 0–100 (default 1; 20 to see piles quickly)
@@ -25,6 +26,7 @@ import AppKit
 /// Command-line options, clamped to safe ranges (a bad value can't divide by zero or overflow).
 struct Options {
     var seconds: Double?
+    var bench: Double?
     var santa: Double?
     var santaEvery: Double?
     var surpriseCycle = false
@@ -44,6 +46,7 @@ struct Options {
             return v
         }
         seconds = value("--seconds").map { max(0, $0) }
+        bench = value("--bench").map { min(3600, max(1, $0)) }
         santa = value("--santa").map { min(3600, max(0, $0)) }
         santaEvery = value("--santa-every").map { min(3600, max(1, $0)) }
         surpriseCycle = args.contains("--surprise-cycle")
@@ -69,7 +72,8 @@ struct Options {
     return NSScreen.screens.map { s in
         ScreenInfo(frame: CGRect(x: s.frame.minX, y: primary.frame.height - s.frame.maxY, width: s.frame.width, height: s.frame.height),
                    menuBar: s.frame.maxY - s.visibleFrame.maxY,
-                   dockThickness: s.visibleFrame.minY - s.frame.minY)
+                   dockThickness: s.visibleFrame.minY - s.frame.minY,
+                   maxFPS: s.maximumFramesPerSecond)
     }
 }
 
@@ -81,6 +85,10 @@ struct Options {
 }
 
 let options = Options(CommandLine.arguments)
+if CommandLine.arguments.contains("--bench"), options.bench == nil || options.seconds != nil || options.windowShots != nil {
+    fputs("Use --bench SECONDS without --seconds or --window-shots.\n", stderr)
+    exit(2)
+}
 if options.log { setvbuf(stdout, nil, _IOLBF, 0) }      // --log lines arrive as they happen, even through a pipe
 let tracker = WindowTracker(debug: options.log)
 let dock = DockInfo()
@@ -109,7 +117,7 @@ guard let device = MTLCreateSystemDefaultDevice() else { fatalError("Snowdrift n
 let controller: Controller
 do {
     controller = try Controller(gpu: try GPU(device: device, debug: options.debug), dock: dock, snowpack: snowpack,
-                                tracker: tracker, fps: options.fps, screens: currentScreens)
+                                tracker: tracker, fps: options.fps, screens: currentScreens, benchmarking: options.bench != nil)
 } catch {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
 }
@@ -136,7 +144,9 @@ if options.debug {
     }
 }
 
-if let seconds = options.seconds {
+if let seconds = options.bench {
+    controller.benchmark(seconds: seconds)
+} else if let seconds = options.seconds {
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { app.terminate(nil) }
 }
 
