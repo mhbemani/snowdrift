@@ -1,5 +1,7 @@
 # Snowdrift for Windows: plan (done: 1.0.0)
 
+Current work: [Phase 1 — Windows 1.2.x](windows-phase-1.md). The milestones below describe the original port.
+
 Same app as macOS 1.0: snow falls over the desktop, piles on window tops and the taskbar, reacts to
 windows you move and to the mouse, and costs as little as possible because it runs all day.
 Target: Windows 11 (Windows 10 should work), x64.
@@ -53,7 +55,8 @@ setup-only pages (driver init, shader compiler) after start, which took the stea
 
 ## Working on the test laptop (a friend's machine)
 
-- Everything stays inside `D:\snowdrift\` (outside the owner's `D:\voicelab` data): source, the Rust
+- The current scripts use `F:\snowdrift\` (W0 used `D:\snowdrift\`). Leave the owner's
+  `D:\voicelab` data alone. Everything stays inside the Snowdrift folder: source, the Rust
   toolchain (official component archives, SHA-256 checked, just unpacked: no rustup installer, which
   could write to the registry), `CARGO_HOME`, build output, test settings, logs. No admin rights,
   PATH/registry changes or Visual Studio (the GNU toolchain brings its own linker).

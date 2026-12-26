@@ -3,13 +3,12 @@
 //! without a desktop.
 
 use std::collections::HashMap;
-use crate::gpu::Rng;
 use crate::model::*;
 use crate::physics::*;
 
 /// A window from the tracker, front to back.
 #[derive(Clone, Copy, Debug)]
-pub struct TrackedWindow { pub id: isize, pub frame: Rect, pub vx: f32, pub vy: f32 }
+pub struct TrackedWindow { pub id: isize, pub frame: Rect, pub vx: f32, pub vy: f32, pub radius: f32 }
 
 /// What the OS reported this frame (global DIPs).
 pub struct FrameInput<'a> {
@@ -17,6 +16,7 @@ pub struct FrameInput<'a> {
     pub taskbar: Option<Rect>,          // None: auto-hidden, or not at the bottom
     pub full_screen_hint: bool,         // the shell says an app is in full screen
     pub mouse: (f32, f32),
+    pub mouse_down: bool,
 }
 
 pub struct Snowpack {
@@ -37,10 +37,17 @@ pub struct Snowpack {
     owner: Vec<Vec<i32>>,
     map_surfaces: Vec<Surface>,
     last_surfaces: HashMap<SurfaceKey, Surface>,
+    /// Snow of windows that left the screen but still exist (another desktop, minimized): kept as it
+    /// was and put back when the window returns; dropped once the window is closed.
+    parked: HashMap<isize, Pile>,
+    last_park_check: f64,
+    /// Whether a window still exists anywhere (main.rs sets IsWindow; tests leave "never").
+    pub window_exists: fn(isize) -> bool,
     last_frame: f64,
     sim_time: f64,
     maps_dirty: bool,
     last_mouse: Option<(f32, f32)>,
+    last_drag: f64,
     rng: Rng,
     next_seed: u32,
     pub debug_log: bool,
@@ -53,7 +60,8 @@ impl Snowpack {
         let mut s = Snowpack {
             lead, rate_scale, points_per_cm, screens: Vec::new(), surfaces: Vec::new(), piles: HashMap::new(),
             clumps: Vec::new(), full_screen: false, covers: Vec::new(), maps: Vec::new(), owner: Vec::new(), map_surfaces: Vec::new(),
-            last_surfaces: HashMap::new(), last_frame: 0.0, sim_time: 0.0, maps_dirty: true, last_mouse: None,
+            last_surfaces: HashMap::new(), parked: HashMap::new(), last_park_check: 0.0, window_exists: |_| false,
+            last_frame: 0.0, sim_time: 0.0, maps_dirty: true, last_mouse: None, last_drag: -1.0,
             rng: Rng::new(0x5eed), next_seed: 1, debug_log: false, growth_boost: 1.0,
         };
         s.reset_screens(screens);
@@ -77,6 +85,7 @@ impl Snowpack {
 
     pub fn clear_all(&mut self) {
         for p in self.piles.values_mut() { p.clear(); }
+        self.parked.clear();
         self.clumps.clear();
         self.maps_dirty = true;
     }
@@ -86,9 +95,15 @@ impl Snowpack {
         let dt = now - self.last_frame;
         if dt <= 0.004 || self.screens.is_empty() { return; }
         self.last_frame = now;
+        if input.mouse_down { self.last_drag = now; }
         let fdt = dt.min(0.05) as f32;
         self.build_surfaces(input);
         self.sync_piles();
+        if !self.parked.is_empty() && now - self.last_park_check > 10.0 {       // drop kept snow of closed windows
+            self.last_park_check = now;
+            let exists = self.window_exists;
+            self.parked.retain(|id, _| exists(*id));
+        }
         self.move_window_snow(fdt);
         self.plow(input.mouse, fdt);
         self.sim_time += dt.min(0.25);
@@ -128,7 +143,7 @@ impl Snowpack {
         let lx = x - s.x;
         if p.h.is_empty() || lx < 0.0 || lx >= s.width { return None; }
         let col = ((lx / COL_W) as usize).min(p.h.len() - 1);
-        Some(s.y + s.drop(col as i32) - p.lift - p.h[col])
+        Some(s.y + s.drop_at(lx) - p.lift - p.h[col])
     }
 
     // MARK: Surfaces
@@ -148,7 +163,10 @@ impl Snowpack {
             let f = Rect { x: w.frame.x + w.vx * ahead, y: w.frame.y + w.vy * ahead, ..w.frame };
             // Skip tops at the very top of a screen (maximized windows).
             let mid = f.x + f.w / 2.0;
-            let on = self.screens.iter().find(|s| mid >= s.frame.x && mid < s.frame.max_x() && f.y.max(s.frame.y) >= s.frame.y && f.y.max(s.frame.y) < s.frame.max_y());
+            let on = self.screens.iter().find(|s| s.frame.contains(mid, f.y)).or_else(|| {
+                // A maximized frame can extend a few pixels above its monitor.
+                self.screens.iter().find(|s| mid >= s.frame.x && mid < s.frame.max_x() && f.y < s.frame.y && f.max_y() > s.frame.y)
+            });
             match on {
                 Some(s) if f.y > s.frame.y + 1.0 => {}
                 Some(_) => { covers.push((w.frame, depth)); continue; }
@@ -157,7 +175,7 @@ impl Snowpack {
             next.push(Surface {
                 key: SurfaceKey::Window(w.id), x: f.x, y: f.y, width: f.w, height: f.h,
                 depth, drops_at_edges: true, max_height: WINDOW_MAX,
-                radius: CORNER_RADIUS, vx: w.vx, vy: w.vy,
+                radius: w.radius, vx: w.vx, vy: w.vy,
             });
         }
         if let Some(t) = input.taskbar {
@@ -170,7 +188,9 @@ impl Snowpack {
             next.push(Surface { key: SurfaceKey::Ground(i), x: s.frame.x, y: s.frame.max_y(), width: s.frame.w, height: 0.0,
                                 depth: 0.95, drops_at_edges: false, max_height: GROUND_MAX, radius: 0.0, vx: 0.0, vy: 0.0 });
         }
-        if next.len() != self.surfaces.len() || next.iter().zip(&self.surfaces).any(|(a, b)| a.key != b.key || a.x != b.x || a.y != b.y || a.width != b.width) {
+        if next.len() != self.surfaces.len() || next.iter().zip(&self.surfaces).any(|(a, b)| {
+            a.key != b.key || a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height || a.radius != b.radius
+        }) {
             self.maps_dirty = true;
         }
         if covers != self.covers { self.maps_dirty = true; }
@@ -187,20 +207,39 @@ impl Snowpack {
             if let Some(p) = self.piles.get_mut(&s.key) {
                 let before = p.n();
                 let cut = p.resize(cols);
+                if let Some(prev) = self.last_surfaces.get(&s.key) {
+                    if prev.radius != s.radius { p.awake = true; }
+                    if prev.width != s.width || prev.height != s.height { p.reset_motion(); }
+                }
                 let after = p.n();
                 if cut > 0.0 { self.spawn_clumps(cut, s.x + after as f32 * COL_W, (before - after) as f32 * COL_W, s.y, &[]); }
                 if before != after { self.maps_dirty = true; }
+            } else if let SurfaceKey::Window(id) = s.key && let Some(mut p) = self.parked.remove(&id) {
+                p.reset_motion();                                         // back from another desktop: its snow returns
+                p.riding = true;
+                p.resize(cols);
+                self.log(|| format!("{:?} is back: {} DIP² of snow put back", s.key, p.mass() as i32));
+                self.piles.insert(s.key, p);
+                self.maps_dirty = true;
             } else {
                 self.next_seed = self.next_seed.wrapping_mul(747796405).wrapping_add(2891336453);
                 self.piles.insert(s.key, Pile::new(cols, self.next_seed));
             }
             self.last_surfaces.insert(s.key, *s);
         }
-        // A window closed, minimized or moved to another desktop: its snow falls.
+        // A window left the screen. Still there (another desktop, minimized): its snow is kept for its
+        // return. Closed: its snow falls.
         let gone: Vec<SurfaceKey> = self.piles.keys().filter(|k| !seen.contains(k) && matches!(k, SurfaceKey::Window(_))).copied().collect();
         for key in gone {
-            if let (Some(p), Some(s)) = (self.piles.remove(&key), self.last_surfaces.remove(&key)) {
-                self.log(|| format!("{:?} no longer a surface: {} DIP² of snow falls", key, p.mass() as i32));
+            let SurfaceKey::Window(id) = key else { continue };
+            if (self.window_exists)(id) {
+                if let Some(p) = self.piles.remove(&key) {
+                    self.log(|| format!("{key:?} left the screen but still exists: {} DIP² of snow kept", p.mass() as i32));
+                    self.parked.insert(id, p);
+                }
+                self.last_surfaces.remove(&key);
+            } else if let (Some(p), Some(s)) = (self.piles.remove(&key), self.last_surfaces.remove(&key)) {
+                self.log(|| format!("{:?} closed: {} DIP² of snow falls", key, p.mass() as i32));
                 self.spawn_clumps(p.mass(), s.x, p.n() as f32 * COL_W, s.y - p.lift, &p.h);
             }
             self.maps_dirty = true;
@@ -211,14 +250,25 @@ impl Snowpack {
 
     fn move_window_snow(&mut self, dt: f32) {
         let max_throw = (2.0 * SLAB_GRAVITY * MAX_THROW_CM * self.points_per_cm).sqrt();
+        let hands_off = self.last_frame - self.last_drag > 0.3; // allow for the tracker trailing a drag
         let surfaces = self.surfaces.clone();
         for s in &surfaces {
             if !matches!(s.key, SurfaceKey::Window(_)) { continue; }
             let Some(p) = self.piles.get_mut(&s.key) else { continue };
             let was_lifted = p.lift > 0.0;
+            // Desktop switches can move a frame thousands of DIPs/s. Ride the whole transition,
+            // including its slow end, without inheriting a throw or slide from it.
+            let speed2 = s.vx * s.vx + s.vy * s.vy;
+            p.riding = hands_off && (speed2 > 1500.0 * 1500.0 || (p.riding && speed2 > 1.0));
+            if p.riding {
+                if was_lifted { self.maps_dirty = true; }
+                p.reset_motion();
+                continue;
+            }
             let broke = p.step_slab(s.y, s.vy, dt, max_throw).is_none();
             let lifted = p.lift > 0.0;
             if p.contact { p.slide_offset += p.step_sideways(s.vx, dt); }
+            p.step_wobble(dt);
             let slid = p.apply_slide();
             if was_lifted || lifted || slid { self.maps_dirty = true; }
             if broke {
@@ -269,6 +319,12 @@ impl Snowpack {
         }
     }
 
+    /// One lump of snow (the candy cane's sprinkle): falls, lands and piles up like any lump.
+    pub fn sprinkle(&mut self, x: f32, y: f32, vx: f32, vy: f32, mass: f32) {
+        let gk = self.rng.range(0.8, 1.2);
+        self.add_clump(x, y, vx, vy, mass, gk);
+    }
+
     /// The pointer where the mouse plow last saw it (global DIPs), for the snowman's push.
     pub fn pointer(&self) -> Option<(f32, f32)> { self.last_mouse }
 
@@ -284,13 +340,23 @@ impl Snowpack {
         let mut order: Vec<Surface> = self.surfaces.iter().filter(|s| s.key == SurfaceKey::Dock).copied().collect();
         order.extend(self.surfaces.iter().filter(|s| s.key != SurfaceKey::Dock).copied());
         for s in order {
-            if s.height > 0.0 && m.0 >= s.x && m.0 < s.x + s.width && m.1 >= s.y && m.1 < s.y + s.height { return; }
+            if s.contains(m.0, m.1) { return; }
+            if self.covers.iter().any(|(r, d)| *d < s.depth && r.contains(m.0, m.1)) { return; }
             if m.0 + r < s.x || m.0 - r >= s.x + s.width { continue; }
             let Some(p) = self.piles.get_mut(&s.key) else { continue };
             if m.1 - r > s.y - p.lift { continue; }
             let Some((spill, right_end)) = p.plow(&s, prev.0, prev.1, m.0, m.1) else { continue };
             let lift = p.lift;
             self.maps_dirty = true;
+            // A fast push throws powder up ahead of the pointer (a slow one just piles it). Drawing
+            // only: the puffs carry no snow, so the push still keeps every bit of it.
+            let (speed, dir) = ((m.0 - prev.0).abs() / dt.max(0.001), if m.0 > prev.0 { 1.0 } else { -1.0 });
+            if speed > 120.0 && let Some(top) = self.snow_top(s.key, m.0 + dir * r * 0.8) {
+                for _ in 0..((speed / 250.0) as usize + 1).min(3) {
+                    let (jx, jvx, jvy, gk) = (self.rng.range(-3.0, 3.0), self.rng.range(-40.0, 40.0), self.rng.range(60.0, 140.0), self.rng.range(0.8, 1.2));
+                    self.add_clump(m.0 + dir * r * 0.8 + jx, top - 2.0, dir * speed * 0.35 + jvx, -jvy - speed * 0.15, 0.0, gk);
+                }
+            }
             if spill > 0.0 {
                 let vx = ((m.0 - prev.0) / dt.max(0.001) * 0.6).clamp(-300.0, 300.0);
                 let lumps = ((spill / (2.0 * CLUMP_MASS)) as usize).clamp(1, 6);
@@ -360,7 +426,7 @@ impl Snowpack {
     fn add_clump(&mut self, x: f32, y: f32, vx: f32, vy: f32, mass: f32, gk: f32) {
         if self.clumps.len() >= MAX_CLUMPS || !x.is_finite() || !y.is_finite() { return; }
         let reach = self.rng.range(LUMP_REACH_CM.0, LUMP_REACH_CM.1) * self.points_per_cm;
-        self.clumps.push(Clump { x, y, vx, vy, mass, size: (mass.sqrt() * 0.9).clamp(2.5, 8.0), gk, fallen: 0.0, reach });
+        self.clumps.push(Clump { x, y, vx, vy, mass, size: if mass == 0.0 { 1.6 } else { (mass.sqrt() * 0.9).clamp(2.5, 8.0) }, gk, fallen: 0.0, reach });   // mass 0: powder
     }
 
     fn step_clumps(&mut self, dt: f32) {
@@ -417,7 +483,7 @@ impl Snowpack {
                 for j in j0..=j1 {
                     let x = left + (j as f32 + 0.5) * step;
                     let col = (((x - surf.x) / COL_W) as i32).clamp(0, p.n() - 1);
-                    let y = surf.y + surf.drop(col) - p.lift - p.h[col as usize] - top;
+                    let y = surf.y + surf.drop_at(x - surf.x) - p.lift - p.h[col as usize] - top;
                     // Behind a maximized window: snow falls in front of it, past this top.
                     if self.covers.iter().any(|(r, d)| *d < surf.depth && x >= r.x && x < r.max_x() && y + top >= r.y && y + top < r.max_y()) { continue; }
                     if y < self.maps[si][j] { self.maps[si][j] = y; self.owner[si][j] = k as i32; }

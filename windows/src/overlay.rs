@@ -94,9 +94,12 @@ impl Overlay {
         Ok(o)
     }
 
-    pub fn present(&self, gpu: &mut Gpu, time: f32, dt: f32, scene: &Scene) -> Result<()> {
+    /// A non-error status such as DXGI_STATUS_OCCLUDED isn't a visible frame.
+    pub fn present(&self, gpu: &mut Gpu, time: f32, dt: f32, scene: &Scene) -> Result<bool> {
         self.renderer.draw(gpu, &self.rtv, &self.dsv, self.px, time, dt, scene)?;
-        unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok() }
+        let status = unsafe { self.swap.Present(0, DXGI_PRESENT(0)) };
+        status.ok()?;
+        Ok(status == S_OK)
     }
 
     /// Screen sharing, recording and screenshots skip the snow.

@@ -6,7 +6,6 @@
 //! operations per frame for ~10 sprites and 4 ropes.
 
 use std::ops::{Add, Mul, Sub};
-use crate::gpu::Rng;
 use crate::model::*;
 use crate::physics::{GRAVITY, MAX_FALL};
 use crate::snowpack::Snowpack;
@@ -14,8 +13,12 @@ use crate::snowpack::Snowpack;
 /// Atlas order (atlas.rs RECTS).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Art {
-    Sleigh, Deer0, Deer1, Deer2, Parachute, Sparkle, Wave0, Wave1,
-    SnowBottom, SnowMid0, SnowMid1, SnowHead, Splat0, Splat1, Smear, Snowball, Throw0, Throw1, Star, Streak, Gift,
+    Sleigh, Deer0, Deer1, Deer2, Parachute, Sparkle,
+    SnowBottom, SnowHead, Splat0, Splat1, Smear, Snowball, Star, Streak,
+    Cane, Burst, Glitter0, Glitter1, Glitter2, Glitter3,
+    LooseBottom, LooseMid, Buttons, Scarf, Hat,
+    Eyes, EyesRound, Carrot, CarrotStub, CarrotUp, CarrotDown, HatRed, HatTop, ScarfPine, ScarfGold,
+    TwigFork, TwigCrook, TwigSprig, TwigBud, TwigSweep, Gift,
 }
 /// Wrappings per shape: ruby, frost, candy cane, starry night, kraft, pine (make.py).
 pub const WRAPPINGS: usize = 6;
@@ -56,12 +59,12 @@ pub enum Item {
 /// What opening a gift brings, rolled by weight (`--surprise-cycle`: in turn; `--surprise NAME`:
 /// always that one, for tests).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Surprise { Snowman, Blizzard, Snowball, Wish, Encore }
-pub const SURPRISES: [Surprise; 5] = [Surprise::Snowman, Surprise::Blizzard, Surprise::Snowball, Surprise::Wish, Surprise::Encore];
+pub enum Surprise { Snowman, Blizzard, Snowball, Wish, Cane }
+pub const SURPRISES: [Surprise; 5] = [Surprise::Snowman, Surprise::Blizzard, Surprise::Snowball, Surprise::Wish, Surprise::Cane];
 const SURPRISE_WEIGHTS: [f32; 5] = [30.0, 25.0, 25.0, 12.0, 8.0];
 impl Surprise {
-    pub fn key(self) -> &'static str { ["snowman", "blizzard", "snowball", "wish", "encore"][self as usize] }
-    pub fn name(self) -> &'static str { ["Round snowman", "Blizzard", "Snowball fight", "Wishing star", "Santa's encore"][self as usize] }
+    pub fn key(self) -> &'static str { ["snowman", "blizzard", "snowball", "wish", "cane"][self as usize] }
+    pub fn name(self) -> &'static str { ["Round snowman", "Blizzard", "Snowball fight", "Wishing star", "Magical candy cane"][self as usize] }
     pub fn parse(s: &str) -> Option<Surprise> { SURPRISES.iter().copied().find(|x| x.key() == s) }
 }
 
@@ -126,32 +129,160 @@ struct Flight {
     release: f32,                        // where the sack lets go: earlier by the gift's drift
     target: Option<SurfaceKey>,          // the window that gets the gift; None = the bottom
     dropped: bool, sag: [V2; 4],
-    encore: bool,                        // the rare surprise: a second pass, waving, no gift
 }
 
-/// A snowman out of a gift: three round balls on a window (riding it, falling if it goes) who waves
-/// now and then. A push with the mouse knocks the balls off; they shatter into snow where they land.
+#[derive(Clone, Copy, PartialEq)]
+enum Ball { Bottom, Middle, Head }
+#[derive(Clone, Copy, PartialEq)]
+enum Pose { Rest, Wave, WindUp, FollowThrough, Loose }
+
+fn pick_art(rng: &mut Rng, choices: &[Art]) -> Art {
+    choices[(rng.next() * choices.len() as f32) as usize]
+}
+
+#[derive(Clone, Copy)]
+struct Twig { art: Art, length: f32, angle: f32 }
+
+impl Twig {
+    fn roll(rng: &mut Rng) -> Self {
+        let art = pick_art(rng, &[Art::TwigFork, Art::TwigCrook, Art::TwigSprig, Art::TwigBud, Art::TwigSweep]);
+        Self { art, length: rng.range(0.82, 1.12), angle: rng.range(-0.86, 0.26) }
+    }
+}
+
+/// Roll once, including for the thrower. Body and head have their own DIPs per SVG unit.
+#[derive(Clone, Copy)]
+struct SnowLook {
+    body: f32, head: f32, turn: f32, tilt: f32, eye_y: f32, spacing: f32,
+    eyes: Art, nose: Art, scarf: Option<Art>, hat: Option<Art>, buttons: bool,
+    back: Twig, front: Twig,
+}
+
+impl SnowLook {
+    fn roll(rng: &mut Rng) -> Self {
+        let body = SNOW_UNIT * rng.range(0.82, 1.15);
+        Self {
+            body, head: body * rng.range(0.86, 1.12), turn: rng.range(-1.0, 1.0), tilt: rng.range(-0.12, 0.12),
+            eye_y: rng.range(-3.0, 1.0), spacing: rng.range(0.85, 1.13),
+            eyes: pick_art(rng, &[Art::Eyes, Art::EyesRound]),
+            nose: pick_art(rng, &[Art::Carrot, Art::CarrotStub, Art::CarrotUp, Art::CarrotDown]),
+            scarf: (rng.next() < 0.20).then(|| pick_art(rng, &[Art::Scarf, Art::ScarfPine, Art::ScarfGold])),
+            hat: (rng.next() < 0.12).then(|| pick_art(rng, &[Art::Hat, Art::HatRed, Art::HatTop])),
+            buttons: rng.next() < 0.25, back: Twig::roll(rng), front: Twig::roll(rng),
+        }
+    }
+
+    fn side(&self) -> f32 { if self.turn < 0.0 { -1.0 } else { 1.0 } }
+    fn head_up(&self) -> f32 { 42.0 * self.body + 25.0 * self.head }
+
+    // The throwing twig pivots at the shoulder. Release from the same spot as the held ball.
+    const SHOULDER: V2 = v(25.0, 8.0);   // relative to the middle ball
+    const WIND_UP_ANGLE: f32 = -1.15;
+    const BALL_SIZE: f32 = 19.0;
+    fn grip(&self) -> V2 { Self::SHOULDER + rotate(v(25.0 * self.front.length + 5.0, 0.0), Self::WIND_UP_ANGLE) }
+    fn hand(&self) -> V2 {
+        let grip = self.grip();
+        v(grip.x * self.side(), grip.y - 36.0) * self.body
+    }
+
+    fn hit(&self, local: V2) -> bool {
+        let belly = (local + v(0.0, 23.0 * self.body)).len() < 36.0 * self.body;
+        let face = (local - v(2.0 * self.side() * self.head, -self.head_up())).len() < 29.0 * self.head;
+        local.y <= 4.0 * self.body && (belly || face)
+    }
+
+    fn part(&self, ball: Ball, p: V2, pose: Pose, squash: f32, angle: f32, alpha: f32, depth: f32, out: &mut Vec<Item>) {
+        let side = self.side();
+        let scale = (if ball == Ball::Head { self.head } else { self.body }) * squash;
+        let rotation = if ball == Ball::Head { angle + self.tilt } else { angle };
+        let zero = V2::default();
+        let mut layer = |a: Art, size: V2, offset: V2, turn_by: f32| {
+            let c = if offset == zero { p } else { p + rotate(v(offset.x * side, offset.y) * scale, rotation) };
+            out.push(Item::Sprite(Sprite { angle: rotation + side * turn_by, alpha, depth,
+                ..sprite(a as usize, c, size.x * scale * side, size.y * scale) }));
+        };
+        match ball {
+            Ball::Bottom => {
+                if pose == Pose::Loose { layer(Art::LooseBottom, v(46.0, 46.0), zero, 0.0); }
+                else { layer(Art::SnowBottom, v(76.0, 68.0), zero, 0.0); }
+            }
+            Ball::Middle => {
+                let loose = pose == Pose::Loose;
+                if loose { layer(Art::LooseMid, v(48.0, 48.0), zero, 0.0); }
+                let lift = match pose {
+                    Pose::Wave => -1.15 + 0.15 * self.front.angle,
+                    Pose::WindUp => Self::WIND_UP_ANGLE,
+                    Pose::FollowThrough => 0.42,
+                    _ => self.front.angle,
+                };
+                // Move the roots inwards on the smaller, detached ball. Both twigs spin with it.
+                layer(self.back.art, v(-64.0 * self.back.length, 24.0), v(if loose { -18.0 } else { -24.0 }, 9.0), -self.back.angle);
+                layer(self.front.art, v(64.0 * self.front.length, 24.0), if loose { v(18.0, 8.0) } else { Self::SHOULDER }, lift);
+                if pose == Pose::WindUp { layer(Art::Snowball, v(Self::BALL_SIZE, Self::BALL_SIZE), self.grip(), 0.0); }
+                if self.buttons { layer(Art::Buttons, v(104.0, 80.0), zero, 0.0); }
+                if let Some(scarf) = self.scarf { layer(scarf, v(104.0, 80.0), zero, 0.0); }
+            }
+            Ball::Head => {
+                layer(Art::SnowHead, v(60.0, 88.0), zero, 0.0);
+                let yaw = self.turn.abs();
+                let length = 0.48 + 0.52 * yaw;
+                layer(self.eyes, v(28.0 * self.spacing, 14.0), v(2.0 + 7.5 * yaw, self.eye_y), 0.0);
+                layer(self.nose, v(32.0 * length, 20.0), v(2.0 + 2.0 * yaw + 12.0 * length, self.eye_y + 8.8), 0.0);
+                if let Some(hat) = self.hat { layer(hat, v(60.0, 88.0), zero, 0.0); }
+            }
+        }
+    }
+
+    fn draw(&self, base: V2, pose: Pose, squash: f32, alpha: f32, depth: f32, out: &mut Vec<Item>) {
+        for (ball, up) in [(Ball::Bottom, 30.0 * self.body), (Ball::Middle, 36.0 * self.body), (Ball::Head, self.head_up())] {
+            self.part(ball, base - v(0.0, up * squash), pose, squash, 0.0, alpha, depth, out);
+        }
+    }
+}
+
+/// One soft body while standing; a push separates it into two balls plus the head.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SnowmanState { Standing { key: SurfaceKey, dx: f32 }, Falling, Melting(f64) }
-struct Snowman { state: SnowmanState, p: V2, vel: V2, born: f64, wave_at: f64, next_wave: f64, depth: f32 }
+struct Snowman { state: SnowmanState, p: V2, vel: V2, born: f64, wave_at: f64, next_wave: f64, depth: f32, look: SnowLook }
 /// A snowball knocked off a snowman: tumbles, then shatters into snow where it lands.
-struct Piece { art: usize, p: V2, vel: V2, size: V2, offset: V2, angle: f32, spin: f32, radius: f32, snow: f32, key: Option<SurfaceKey> }
+struct Piece { ball: Ball, look: SnowLook, p: V2, vel: V2, angle: f32, spin: f32, radius: f32, snow: f32, key: Option<SurfaceKey> }
 /// Snowball fight: a snowman pops up at the bottom, winds up and throws; the snowball grows as it
 /// comes, splats on the glass, clings, slides down leaving a smear and drops into the snow. The
 /// thrower then stays as a regular snowman.
-struct Throw { t0: f64, rect: Rect, base: V2, stand: (SurfaceKey, f32), hit: V2, splat: usize, spin: f32, landed: bool, stays: bool }
+struct Throw { t0: f64, rect: Rect, base: V2, stand: (SurfaceKey, f32), hit: V2, splat: usize, spin: f32, landed: bool, stays: bool, look: SnowLook }
 /// Wishing star: the sky darkens, a star streaks across shedding glitter while "Make a wish" fades in.
 struct Glitter { p: V2, vel: V2, born: f64, life: f64, size: f32, phase: f32 }
 struct Wish { t0: f64, rect: Rect, from: V2, to: V2, glitter: Vec<Glitter>, last_shed: f64 }
 
-const SNOW_UNIT: f32 = 0.7;
-/// The snowman's balls, bottom to top (SVG units): art, image size, centre above the ground, radius,
-/// image centre from the ball centre, snow left when it shatters.
-const BALLS: [(Art, V2, f32, f32, f32, f32); 3] = [
-    (Art::SnowBottom, v(58.0, 58.0), 25.0, 25.5, 0.0, 420.0),
-    (Art::SnowMid0, v(90.0, 60.0), 61.0, 18.5, 0.0, 260.0),
-    (Art::SnowHead, v(46.0, 60.0), 90.0, 17.5, -4.0, 200.0),
-];
+/// Magical candy cane: stands in for the pointer for 45 s (main.rs hides the real one). Its click point
+/// is on the stick, so where you click never moves. It leans with the pointer's speed, sheds glitter
+/// and real snow (which lands and piles up) as it moves, twinkles at rest, and taps on a click.
+struct Cane {
+    t0: f64, p: Option<V2>, v: V2,                 // the pointer and its smoothed speed (DIP/s)
+    lean: f32, lean_v: f32,
+    tap_at: f64, burst: Option<V2>,                // the last tap, where its hook hit
+    was_down: bool,                                // the click that opened the gift isn't a tap
+    shed: f32, snow_shed: f32, last_twinkle: f64,  // distance moved since the last glitter / snow
+}
+/// A piece of glitter the cane shed.
+struct Dust { p: V2, vel: V2, born: f64, life: f32, size: f32, spin: f32, art: usize }
+const CANE_TIME: f64 = 45.0;
+const CANE_UNIT: f32 = 0.48;                       // DIPs per SVG unit: 17 × 47 on screen
+const CANE_REST: f32 = -0.26;                      // radians: leaning left like a pointer (-15°)
+const CANE_HOT: V2 = v(30.0, 48.0);                // the click point in candy-cane.svg
+const CANE_CENTRE: V2 = v(20.0, 57.0);             // the image's centre (viewBox 2 8 36 98)
+const CANE_HEAD: V2 = v(20.0, 15.0);               // the top of the hook
+/// The tap: added to the cane's angle over 0.38 s (lift back, strike, bounce, back); the hook hits at 0.16 s.
+const TAP_KEYS: [(f32, f32); 6] = [(0.0, 0.0), (0.09, 0.47), (0.16, -0.82), (0.22, -0.61), (0.26, -0.70), (0.38, 0.0)];
+fn tap_angle(t: f32) -> f32 {
+    if t <= 0.0 || t >= TAP_KEYS[5].0 { return 0.0; }
+    let i = TAP_KEYS.iter().rposition(|k| k.0 <= t).unwrap_or(0);
+    let (a, b) = (TAP_KEYS[i], TAP_KEYS[i + 1]);
+    let k = (t - a.0) / (b.0 - a.0);
+    a.1 + (b.1 - a.1) * k * k * (3.0 - 2.0 * k)                  // smoothstep between keys
+}
+
+const SNOW_UNIT: f32 = 0.8;
 const SNOWMAN_LIFE: f64 = 240.0;
 const PUSH_GUARD: f64 = 2.0;                        // a new snowman can't be knocked over (the opening click)
 pub const BLIZZARD_TIME: f64 = 37.5;
@@ -208,7 +339,10 @@ pub struct Visit {
     pitches: Vec<Throw>,
     wish: Option<Wish>,
     blizzard_at: Option<f64>,
-    encore_next: bool,
+    cane: Option<Cane>,
+    dust: Vec<Dust>,
+    /// Set by main.rs each frame: the left mouse button is down (the cane's tap).
+    pub mouse_down: bool,
     opened: Vec<(Surprise, V2, SurfaceKey)>,   // waiting for the next frame (needs the snowpack)
     last_pointer: Option<V2>,
     turn: usize,
@@ -253,8 +387,9 @@ pub fn gallop_frame(i: usize, t: f32) -> usize { GALLOP[((t * DEER[i].rate + DEE
 
 fn rotate(p: V2, a: f32) -> V2 { v(p.x * a.cos() - p.y * a.sin(), p.x * a.sin() + p.y * a.cos()) }
 
-fn covered(p: V2, surfaces: &[Surface], nearer_than: f32) -> bool {
-    surfaces.iter().any(|s| s.height > 0.0 && s.depth < nearer_than && p.x >= s.x && p.x < s.x + s.width && p.y >= s.y && p.y < s.y + s.height)
+fn covered(p: V2, sp: &Snowpack, nearer_than: f32) -> bool {
+    sp.covers.iter().any(|(r, depth)| *depth < nearer_than && r.contains(p.x, p.y)) ||
+        sp.surfaces.iter().any(|s| s.depth < nearer_than && s.contains(p.x, p.y))
 }
 
 impl Visit {
@@ -262,7 +397,7 @@ impl Visit {
         let rest = std::array::from_fn(|i| (point(ROPES[i].1, None) - point(ROPES[i].0, None)).len() * 1.05);
         Visit { flight: None, gifts: Vec::new(), sparks: Vec::new(), enabled: true, test_interval: None, window_chance: 0.4, next_at: None,
                 requested: false, last: 0.0, next_id: 1, now: 0.0, rest, rng: Rng::new(seed), snowmen: Vec::new(), pieces: Vec::new(),
-                pitches: Vec::new(), wish: None, blizzard_at: None, encore_next: false, opened: Vec::new(), last_pointer: None, turn: 0,
+                pitches: Vec::new(), wish: None, blizzard_at: None, cane: None, dust: Vec::new(), mouse_down: false, opened: Vec::new(), last_pointer: None, turn: 0,
                 cycle_surprises: false, forced_surprise: None, auto_open: None, found: Vec::new() }
     }
 
@@ -271,7 +406,7 @@ impl Visit {
 
     pub fn is_active(&self) -> bool {
         self.flight.is_some() || !self.gifts.is_empty() || !self.sparks.is_empty() || !self.snowmen.is_empty() || !self.pieces.is_empty()
-            || !self.pitches.is_empty() || self.wish.is_some() || self.blizzard_at.is_some()
+            || !self.pitches.is_empty() || self.wish.is_some() || self.blizzard_at.is_some() || self.cane.is_some() || !self.dust.is_empty()
     }
 
     /// The blizzard surprise, 0...1: fades in over 2 s, out over the last 4. The renderer adds heavy,
@@ -305,6 +440,7 @@ impl Visit {
         self.step_pieces(dt, sp);
         self.step_throws(sp);
         self.step_wish(dt);
+        self.step_cane(dt, sp);
         if self.blizzard_at.is_some_and(|t0| now - t0 > BLIZZARD_TIME) { self.blizzard_at = None; }
         self.sparks.retain(|s| now - s.t0 <= 0.8);
         for s in &mut self.sparks { s.vel.y += 300.0 * dt; s.p = s.p + s.vel * dt; }
@@ -317,14 +453,6 @@ impl Visit {
         if sp.screens.is_empty() { return false; }
         let si = ((self.rng.next() * sp.screens.len() as f32) as usize).min(sp.screens.len() - 1);
         let s = sp.screens[si].frame;
-        if self.encore_next {                                              // a second pass, waving: no gift
-            self.encore_next = false;
-            let dir = if self.rng.next() < 0.5 { 1.0 } else { -1.0 };
-            let y0 = self.rng.range(s.y + 20.0, (s.y + s.h / 4.0).max(s.y + 21.0));
-            self.flight = Some(Flight { t0: self.now, screen: si, y0, x0: if dir > 0.0 { s.x - 320.0 } else { s.max_x() + 320.0 }, dir,
-                                        drop_x: 0.0, release: 0.0, target: None, dropped: true, sag: [V2::default(); 4], encore: true });
-            return true;
-        }
         let min_y = s.y + 20.0;
         let max_y = (s.y + s.h / 3.0 - SLEIGH_TL.y - SLEIGH_SIZE.y).max(min_y);
         let mut y0 = self.rng.range(min_y, max_y);
@@ -375,7 +503,7 @@ impl Visit {
                      spans.iter().map(|(a, b)| format!("{}–{}", *a as i32, *b as i32)).collect::<Vec<_>>());
         }
         self.flight = Some(Flight { t0: self.now, screen: si, y0, x0, dir, drop_x, release: drop_x - drift,
-                                    target: target.map(|t| t.key), dropped: false, sag: [V2::default(); 4], encore: false });
+                                    target: target.map(|t| t.key), dropped: false, sag: [V2::default(); 4] });
         true
     }
 
@@ -460,7 +588,7 @@ impl Visit {
                             g.depth = depth;
                             g.angle *= 1.0 - (10.0 * dt).min(1.0);
                             if now >= g.next_wiggle { g.wiggle_at = now; g.next_wiggle = now + 4.5 + 1.5 * ((g.id as f64 * 0.618 + now) % 1.0); }
-                            let target = if covered(g.p - v(0.0, 12.0), &sp.surfaces, depth + 0.002) { 0.0 } else { 1.0 };
+                            let target = if covered(g.p - v(0.0, 12.0), sp, depth + 0.002) { 0.0 } else { 1.0 };
                             g.alpha += (target - g.alpha) * (12.0 * dt).min(1.0);
                             if now - g.landed_at > GIFT_LIFE { g.state = GiftState::Fading(now); }
                             if self.auto_open.is_some_and(|a| now - g.landed_at > a) { auto.push(g.id); }
@@ -484,8 +612,9 @@ impl Visit {
     // MARK: Clicks
 
     /// Landed gifts that can be clicked: id and box (global DIPs).
-    pub fn clickable(&self) -> Vec<(i32, Rect)> {
+    pub fn clickable(&self, sp: &Snowpack) -> Vec<(i32, Rect)> {
         self.gifts.iter().filter(|g| matches!(g.state, GiftState::Landed { .. }) && g.alpha > 0.5)
+            .filter(|g| !covered(g.p - v(0.0, 12.0), sp, g.depth))
             .map(|g| { let s = gift_size(g.shape); (g.id, Rect { x: g.p.x - s.x / 2.0 - 3.0, y: g.p.y - s.y - 3.0, w: s.x + 6.0, h: s.y + 5.0 }) })
             .collect()
     }
@@ -532,7 +661,8 @@ impl Visit {
         match surprise {
             Surprise::Snowman => {
                 let state = sp.surfaces.iter().find(|s| s.key == key).map(|s| SnowmanState::Standing { key, dx: p.x - s.x }).unwrap_or(SnowmanState::Falling);
-                self.snowmen.push(Snowman { state, p, vel: V2::default(), born: now, wave_at: -10.0, next_wave: now + 1.5, depth: 0.0 });
+                self.snowmen.push(Snowman { state, p, vel: V2::default(), born: now, wave_at: -10.0, next_wave: now + 1.5, depth: 0.0,
+                                            look: SnowLook::roll(&mut self.rng) });
             }
             Surprise::Blizzard => self.blizzard_at = Some(now),
             Surprise::Snowball => self.start_throw(p, sp),
@@ -544,7 +674,8 @@ impl Visit {
                 let to = v(r.x + r.w / 2.0 + dir * r.w * 0.32, y0 + r.h * 0.22);
                 self.wish = Some(Wish { t0: now, rect: r, from, to, glitter: Vec::new(), last_shed: 0.0 });
             },
-            Surprise::Encore => { self.encore_next = true; self.send_now(Some(now + 2.0)); }
+            Surprise::Cane => self.cane = Some(Cane { t0: now, p: None, v: V2::default(), lean: CANE_REST, lean_v: 0.0, tap_at: -10.0, burst: None,
+                                                      was_down: true, shed: 0.0, snow_shed: 0.0, last_twinkle: 0.0 }),
         }
     }
 
@@ -568,7 +699,8 @@ impl Visit {
         let hit = v(r.x + r.w * self.rng.range(0.25, 0.75), r.y + r.h * self.rng.range(0.25, 0.42));
         let splat = (if self.rng.next() < 0.5 { Art::Splat0 } else { Art::Splat1 }) as usize;
         let spin = self.rng.range(-0.25, 0.25);
-        self.pitches.push(Throw { t0: self.now, rect: r, base: v(x, y), stand, hit, splat, spin, landed: false, stays: false });
+        self.pitches.push(Throw { t0: self.now, rect: r, base: v(x, y), stand, hit, splat, spin, landed: false, stays: false,
+                                  look: SnowLook::roll(&mut self.rng) });
     }
 
     /// How far a splat has slid down the glass t s after it lets go: slowly at first, then faster.
@@ -581,7 +713,7 @@ impl Visit {
             if !th.stays && now - th.t0 >= STAY {                            // he stays, like the other snowmen
                 th.stays = true;
                 self.snowmen.push(Snowman { state: SnowmanState::Standing { key: th.stand.0, dx: th.stand.1 }, p: th.base, vel: V2::default(),
-                                            born: now, wave_at: -10.0, next_wave: now + 3.0, depth: 0.0 });
+                                            born: now, wave_at: -10.0, next_wave: now + 3.0, depth: 0.0, look: th.look });
             }
             let size = th.rect.h * 0.36;
             let y = th.hit.y + Self::slide((now - th.t0) as f32 - SLIDE);
@@ -614,19 +746,15 @@ impl Visit {
             }
             if !th.stays {                                                    // the thrower: pops up, winds up, throws
                 let squash = (t / POP_IN).min(1.0);
-                for (art, img, up, _, off, _) in BALLS {
-                    let art = if art != Art::SnowMid0 { art } else if t < POP_IN { Art::SnowMid0 } else if t < WIND_UP { Art::Throw0 } else { Art::Throw1 };
-                    let img = if matches!(art, Art::Throw0 | Art::Throw1) { v(90.0, 84.0) } else { img };
-                    let c = th.base - v(0.0, (up - off) * SNOW_UNIT * squash);
-                    out.push(Item::Sprite(sprite(art as usize, c, img.x * SNOW_UNIT * squash, img.y * SNOW_UNIT * squash)));
-                }
+                let pose = if t < POP_IN { Pose::Rest } else if t < WIND_UP { Pose::WindUp } else { Pose::FollowThrough };
+                th.look.draw(th.base, pose, squash, 1.0, 0.0, out);
             }
             if (WIND_UP..IMPACT).contains(&t) {                               // the snowball, growing as it comes
                 let k = (t - WIND_UP) / (IMPACT - WIND_UP);
-                let hand = th.base - v(-14.0, 92.0 * SNOW_UNIT);
+                let hand = th.base + th.look.hand();
                 let p = hand + (th.hit - hand) * k - v(0.0, 90.0 * (std::f32::consts::PI * k).sin());
-                let s = 12.0 / (1.0 - 0.82 * k);
-                out.push(Item::Sprite(Sprite { angle: k * 6.0, ..sprite(Art::Snowball as usize, p, s, s) }));
+                let s = SnowLook::BALL_SIZE * th.look.body / (1.0 - 0.82 * k);
+                out.push(Item::Sprite(Sprite { angle: k * 6.0, ..sprite(Art::Snowball as usize, p, s * th.look.side(), s) }));
             }
         }
     }
@@ -695,14 +823,12 @@ impl Visit {
                         f.depth = depth;
                         if now >= f.next_wave { f.wave_at = now; f.next_wave = now + self.rng.range(6.0, 9.0) as f64; }
                         if now - f.born > SNOWMAN_LIFE { f.state = SnowmanState::Melting(now); }
-                        // Pushed (after the guard, so the click that opened his gift can't): the pointer
-                        // moving through one of his balls knocks them all off.
-                        let pushed = now - f.born > PUSH_GUARD && pointer_v.len() > 40.0 && pointer.is_some_and(|m|
-                            BALLS.iter().any(|b| (m - (f.p - v(0.0, b.2 * SNOW_UNIT))).len() < b.3 * SNOW_UNIT + 4.0));
+                        // Hit the visible body and head, not the smaller loose balls or the twig tips.
+                        let pushed = now - f.born > PUSH_GUARD && pointer_v.len() > 40.0 && pointer.is_some_and(|m| f.look.hit(m - f.p));
                         let tested = self.auto_open.is_some_and(|a| now - f.born > a + 3.0);
                         if pushed || tested {
                             let (p, push) = (f.p, if tested { v(400.0, -60.0) } else { pointer_v });
-                            self.topple(p, push, key);
+                            self.topple(p, push, key, f.look);
                             keep = false;
                         }
                     }
@@ -727,14 +853,18 @@ impl Visit {
     }
 
     /// The snowman's balls fly off with the push, tumbling; each shatters into snow where it lands.
-    fn topple(&mut self, p: V2, push: V2, key: SurfaceKey) {
+    fn topple(&mut self, p: V2, push: V2, key: SurfaceKey, look: SnowLook) {
         let base = v((push.x * 0.35).clamp(-400.0, 400.0), (push.y * 0.35).clamp(-300.0, 0.0));
         let turn = if push.x >= 0.0 { 1.0 } else { -1.0 };
-        for (k, (art, img, up, r, off, snow)) in BALLS.iter().enumerate() {
+        let balls = [(Ball::Bottom, 20.0 * look.body, 20.0 * look.body, 420.0),
+                     (Ball::Middle, 36.0 * look.body, 22.0 * look.body, 260.0),
+                     (Ball::Head, look.head_up(), 25.0 * look.head, 200.0)];
+        for (k, (ball, up, radius, snow)) in balls.into_iter().enumerate() {
             let fk = k as f32;
+            let ratio = (if ball == Ball::Head { look.head } else { look.body }) / SNOW_UNIT;
             let vel = base * (0.6 + 0.25 * fk) + v(self.rng.range(-40.0, 40.0), -(60.0 + 50.0 * fk) + self.rng.range(-20.0, 20.0));
-            self.pieces.push(Piece { art: *art as usize, p: p - v(0.0, up * SNOW_UNIT), vel, size: *img * SNOW_UNIT, offset: v(0.0, off * SNOW_UNIT),
-                                     angle: 0.0, spin: turn * self.rng.range(2.0, 6.0), radius: r * SNOW_UNIT, snow: *snow, key: Some(key) });
+            self.pieces.push(Piece { ball, look, p: p - v(0.0, up), vel, angle: 0.0, spin: turn * self.rng.range(2.0, 6.0),
+                                     radius, snow: snow * ratio * ratio, key: Some(key) });
         }
     }
 
@@ -756,6 +886,102 @@ impl Visit {
         self.pieces = pieces;
     }
 
+    // MARK: Magical candy cane
+
+    fn cane_alpha(&self, c: &Cane) -> f32 {
+        let t = (self.now - c.t0) as f32;
+        (t / 0.3).min((CANE_TIME as f32 - t) / 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Keep the real pointer through both fades, and while no screen contains the hot spot.
+    pub fn cane_ready(&self, screens: &[ScreenInfo]) -> bool {
+        let Some(c) = &self.cane else { return false };
+        self.cane_alpha(c) >= 1.0 && c.p.is_some_and(|p| screens.iter().any(|s| s.frame.contains(p.x, p.y)))
+    }
+    /// Ends the cane early (the snow paused, or the tray menu opens): the real pointer comes back.
+    pub fn end_cane(&mut self) { self.cane = None; }
+
+    fn cane_angle(&self, c: &Cane) -> f32 { c.lean + tap_angle((self.now - c.tap_at) as f32) }
+    fn cane_point(&self, c: &Cane, p: V2, art: V2) -> V2 { p + rotate((art - CANE_HOT) * CANE_UNIT, self.cane_angle(c)) }
+
+    fn shed_dust(&mut self, p: V2, vel: V2, life: (f32, f32)) {
+        if self.dust.len() >= 150 { return; }
+        let r = &mut self.rng;
+        let art = [Art::Glitter0, Art::Glitter1, Art::Glitter2, Art::Glitter3][(r.next() * 4.0) as usize] as usize;
+        self.dust.push(Dust { p, vel, born: self.now, life: r.range(life.0, life.1), size: r.range(4.0, 8.0), spin: r.range(-4.0, 4.0), art });
+    }
+
+    fn step_cane(&mut self, dt: f32, sp: &mut Snowpack) {
+        let now = self.now;
+        self.dust.retain(|d| ((now - d.born) as f32) <= d.life);
+        for d in &mut self.dust { d.vel.y += 40.0 * dt; d.vel = d.vel * (1.0 - (1.5 * dt).min(1.0)); d.p = d.p + d.vel * dt; }
+        let Some(mut c) = self.cane.take() else { return };
+        if now - c.t0 > CANE_TIME { return; }
+        if let Some((x, y)) = sp.pointer() {
+            let m = v(x, y);
+            let (moved, raw) = match c.p { Some(p) => ((m - p).len(), (m - p) * (1.0 / dt.max(0.001))), None => (0.0, V2::default()) };
+            c.v = c.v + (raw - c.v) * (12.0 * dt).min(1.0);
+            c.p = Some(m);
+            // Leans back from the way it moves, on a spring, so it swings a little and settles.
+            let target = CANE_REST - (c.v.x * 0.0005).clamp(-0.35, 0.35);
+            c.lean_v += (120.0 * (target - c.lean) - 12.0 * c.lean_v) * dt;
+            c.lean += c.lean_v * dt;
+            // Moving: glitter from the hook every 9 DIPs, a pinch of real snow every 40.
+            let head = self.cane_point(&c, m, CANE_HEAD);
+            c.shed += moved;
+            c.snow_shed += moved;
+            while c.shed > 9.0 {
+                c.shed -= 9.0;
+                let (jx, jy, vx, vy) = (self.rng.range(-3.0, 3.0), self.rng.range(-3.0, 3.0), self.rng.range(-25.0, 25.0), self.rng.range(-20.0, 20.0));
+                self.shed_dust(head + v(jx, jy), c.v * -0.08 + v(vx, vy), (0.5, 1.1));
+            }
+            if c.snow_shed > 40.0 {
+                c.snow_shed = 0.0;
+                sp.sprinkle(head.x, head.y, -c.v.x * 0.05, -20.0, 5.0);
+            }
+            // At rest: now and then a twinkle by the hook.
+            if c.v.len() < 20.0 && now - c.last_twinkle > 0.7 {
+                c.last_twinkle = now;
+                let (jx, jy) = (self.rng.range(-7.0, 7.0), self.rng.range(-7.0, 7.0));
+                self.shed_dust(head + v(jx, jy), V2::default(), (0.6, 0.9));
+            }
+        }
+        // A click: tap. The hook hits at 0.16 s: a burst, glitter and a puff of snow there.
+        if self.mouse_down && !c.was_down { c.tap_at = now; c.burst = None; }
+        c.was_down = self.mouse_down;
+        if let Some(p) = c.p && c.burst.is_none() && now - c.tap_at >= 0.16 && now - c.tap_at < 1.0 {
+            let head = self.cane_point(&c, p, CANE_HEAD);
+            c.burst = Some(head);
+            for k in 0..10 {
+                let a = k as f32 / 10.0 * std::f32::consts::TAU;
+                let speed = self.rng.range(60.0, 120.0);
+                self.shed_dust(head, v(a.cos(), a.sin()) * speed, (0.5, 1.1));
+            }
+            sp.burst(head.x, head.y, 40.0, 0.3);
+        }
+        self.cane = Some(c);
+    }
+
+    fn cane_items(&self, out: &mut Vec<Item>) {
+        for d in &self.dust {
+            let age = (self.now - d.born) as f32;
+            let k = age / d.life;
+            out.push(Item::Sprite(Sprite { angle: d.spin * age, alpha: (k * 8.0).min((1.0 - k) * 2.0).clamp(0.0, 1.0), ..sprite(d.art, d.p, d.size, d.size) }));
+        }
+        let Some(c) = &self.cane else { return };
+        let Some(p) = c.p else { return };
+        let alpha = self.cane_alpha(c);
+        let centre = self.cane_point(c, p, CANE_CENTRE);
+        out.push(Item::Sprite(Sprite { angle: self.cane_angle(c), alpha, ..sprite(Art::Cane as usize, centre, 36.0 * CANE_UNIT, 98.0 * CANE_UNIT) }));
+        if let Some(b) = c.burst {
+            let k = (self.now - c.tap_at - 0.16) as f32 / 0.3;
+            if k < 1.0 {
+                let size = 24.0 * (0.6 + 0.6 * k);
+                out.push(Item::Sprite(Sprite { alpha: 1.0 - k * k, ..sprite(Art::Burst as usize, b, size, size) }));
+            }
+        }
+    }
+
     // MARK: What to draw
 
     /// Everything to draw this frame, back to front.
@@ -767,8 +993,7 @@ impl Visit {
             let t = (now - f.t0) as f32;
             let (sc, sa) = pose(-1, Some(t));
             let sleigh = Self::to_global(f, sc, t);
-            let art = if !f.encore { Art::Sleigh } else if (t * 3.0) as i32 % 2 == 0 { Art::Wave0 } else { Art::Wave1 };
-            out.push(Item::Sprite(Sprite { angle: f.dir * sa, ..sprite(art as usize, sleigh, f.dir * SLEIGH_SIZE.x, SLEIGH_SIZE.y) }));
+            out.push(Item::Sprite(Sprite { angle: f.dir * sa, ..sprite(Art::Sleigh as usize, sleigh, f.dir * SLEIGH_SIZE.x, SLEIGH_SIZE.y) }));
             for far in [true, false] {
                 for (i, r) in ROPES.iter().enumerate() {
                     if (r.1 == 0 || r.1 == 1) != far { continue; }
@@ -778,7 +1003,7 @@ impl Visit {
                 }
                 for (i, d) in DEER.iter().enumerate() {
                     if d.far != far { continue; }
-                    let art = Art::Deer0 as usize + gallop_frame(i, t);
+                    let art = [Art::Deer0, Art::Deer1, Art::Deer2][gallop_frame(i, t)] as usize;
                     let (pc, pa) = pose(i as i32, Some(t));
                     let c = Self::to_global(f, pc, t);
                     out.push(Item::Sprite(Sprite { angle: f.dir * pa, shade: if far { 0.8 } else { 1.0 }, ..sprite(art, c, f.dir * DEER_SIZE.x, DEER_SIZE.y) }));
@@ -830,16 +1055,14 @@ impl Visit {
             if let SnowmanState::Melting(t0) = f.state { let k = ((now - t0) / 2.5) as f32; squash = 1.0 - 0.6 * k; alpha = 1.0 - k; }
             let w = now - f.wave_at;
             let waving = w < 1.2 && (w * 6.0) as i32 % 2 == 0;
-            for (art, img, up, _, off, _) in BALLS {
-                let art = if art == Art::SnowMid0 && waving { Art::SnowMid1 } else { art };
-                let c = f.p - v(0.0, (up - off) * SNOW_UNIT * squash);
-                out.push(Item::Sprite(Sprite { alpha: alpha.max(0.0), depth: f.depth, ..sprite(art as usize, c, img.x * SNOW_UNIT * squash, img.y * SNOW_UNIT * squash) }));
-            }
+            let pose = if waving { Pose::Wave } else { Pose::Rest };
+            f.look.draw(f.p, pose, squash, alpha.max(0.0), f.depth, out);
         }
         for p in &self.pieces {
-            out.push(Item::Sprite(Sprite { angle: p.angle, ..sprite(p.art, p.p + rotate(p.offset, p.angle), p.size.x, p.size.y) }));
+            p.look.part(p.ball, p.p, Pose::Loose, 1.0, p.angle, 1.0, 0.0, out);
         }
         self.wish_items(out);
+        self.cane_items(out);
         for s in &self.sparks {
             let k = ((now - s.t0) / 0.8) as f32;
             let size = 24.0 * GIFT_UNIT * (1.0 - k) * 0.9;
@@ -876,7 +1099,7 @@ fn landing(x: f32, prev_y: f32, y: f32, target: Option<SurfaceKey>, sp: &Snowpac
         let wanted = match target { Some(t) => s.key == t, None => matches!(s.key, SurfaceKey::Dock | SurfaceKey::Ground(_)) };
         if !wanted { continue; }
         let Some(top) = sp.snow_top(s.key, x) else { continue };
-        if top > prev_y - 0.5 && top <= y && best.is_none_or(|b| top < b.0) && !covered(v(x, top - 6.0), &sp.surfaces, s.depth) {
+        if top > prev_y - 0.5 && top <= y && best.is_none_or(|b| top < b.0) && !covered(v(x, top - 6.0), sp, s.depth) {
             best = Some((top, *s));
         }
     }

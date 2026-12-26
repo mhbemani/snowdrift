@@ -3,12 +3,24 @@
 
 use crate::physics::*;
 
+/// Small deterministic random generator shared by the simulation and renderer.
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Rng { Rng(seed | 1) }
+    pub fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+    pub fn range(&mut self, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * self.next() }
+}
+
 /// A rectangle in global DIPs (y down).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 impl Rect {
     pub fn max_x(&self) -> f32 { self.x + self.w }
     pub fn max_y(&self) -> f32 { self.y + self.h }
+    pub fn contains(&self, x: f32, y: f32) -> bool { x >= self.x && x < self.max_x() && y >= self.y && y < self.max_y() }
 }
 
 /// One screen: its rect in global DIPs and its flakes' landing rate (set by the renderer).
@@ -31,6 +43,10 @@ pub struct Surface {
 }
 
 impl Surface {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y + self.drop_at(x - self.x) && y < self.y + self.height
+    }
+
     /// How far the top edge has curved down at local x (0 in the flat middle).
     pub fn drop_at(&self, x: f32) -> f32 {
         let d = x.min(self.width - x);
@@ -63,7 +79,9 @@ pub struct Pile {
     ghost_y: f32, ghost_v: f32,
     slab_y: f32, pub slab_v: f32,
     pub lift: f32,
+    pub riding: bool,                    // locked to the window through a system animation
     pub us: f32, wvx: f32, sliding: bool, side_ready: bool,
+    pub lean: f32, lean_v: f32, pub squash: f32, squash_v: f32, last_wvx: f32,   // wobble, drawing only
     pub packed: Vec<f32>,
     pub hill_start: i32,
     pub hill_layer: Vec<f32>,
@@ -76,8 +94,9 @@ impl Pile {
     pub fn new(columns: i32, seed: u32) -> Pile {
         Pile {
             h: vec![0.0; columns.max(1) as usize], awake: true, edge_loss: (0.0, 0.0), slide_offset: 0.0,
-            contact: true, slab_ready: false, ghost_y: 0.0, ghost_v: 0.0, slab_y: 0.0, slab_v: 0.0, lift: 0.0,
-            us: 0.0, wvx: 0.0, sliding: false, side_ready: false, packed: Vec::new(),
+            contact: true, slab_ready: false, ghost_y: 0.0, ghost_v: 0.0, slab_y: 0.0, slab_v: 0.0, lift: 0.0, riding: false,
+            us: 0.0, wvx: 0.0, sliding: false, side_ready: false, lean: 0.0, lean_v: 0.0, squash: 0.0, squash_v: 0.0, last_wvx: 0.0,
+            packed: Vec::new(),
             hill_start: 0, hill_layer: Vec::new(), seed: seed.max(1),
         }
     }
@@ -100,8 +119,8 @@ impl Pile {
 
     pub fn clear(&mut self) {
         self.h.iter_mut().for_each(|v| *v = 0.0);
-        self.packed.clear(); self.hill_layer.clear(); self.edge_loss = (0.0, 0.0); self.slide_offset = 0.0;
-        self.contact = true; self.slab_ready = false; self.lift = 0.0; self.sliding = false; self.side_ready = false; self.awake = true;
+        self.packed.clear(); self.hill_layer.clear(); self.edge_loss = (0.0, 0.0); self.awake = true; self.riding = false;
+        self.reset_motion();
     }
 
     /// Change the number of columns. Returns the snow cut off the right end.
@@ -149,6 +168,7 @@ impl Pile {
         self.slab_v = (self.slab_v + SLAB_GRAVITY * dt).min(2000.0);
         self.slab_y += self.slab_v * dt;
         if self.slab_y >= yw {
+            self.squash_v -= (self.slab_v - vw).min(800.0) * SQUASH_GAIN;   // squashes on landing, then bounces
             self.contact = true; self.ghost_y = yw; self.ghost_v = vw; self.lift = 0.0;
             return Some(0.0);
         }
@@ -174,6 +194,27 @@ impl Pile {
         }
         self.us -= if rel > 0.0 { brake } else { -brake };
         (self.us - self.wvx) * dt
+    }
+
+    /// The wobble (see macOS `stepWobble`): the top leans back when the window speeds up, sloshes
+    /// forward when it slows down, and a landing squash bounces back. Drawing only. True while moving.
+    pub fn step_wobble(&mut self, dt: f32) -> bool {
+        self.lean_v -= (self.wvx - self.last_wvx) * LEAN_GAIN * LEAN_STIFFNESS.sqrt();
+        self.last_wvx = self.wvx;
+        self.lean_v += (-LEAN_STIFFNESS * self.lean - LEAN_DAMPING * self.lean_v) * dt;
+        self.lean = (self.lean + self.lean_v * dt).clamp(-LEAN_MAX, LEAN_MAX);
+        self.squash_v += (-SQUASH_STIFFNESS * self.squash - SQUASH_DAMPING * self.squash_v) * dt;
+        self.squash = (self.squash + self.squash_v * dt).clamp(-0.35, 0.3);
+        let moving = self.lean.abs() > 0.02 || self.lean_v.abs() > 0.2 || self.squash.abs() > 0.003 || self.squash_v.abs() > 0.03;
+        if !moving { self.lean = 0.0; self.lean_v = 0.0; self.squash = 0.0; self.squash_v = 0.0; }
+        moving
+    }
+
+    /// Fresh motion state, for snow put back on a window that returned from another desktop.
+    pub fn reset_motion(&mut self) {
+        self.contact = true; self.slab_ready = false; self.side_ready = false; self.lift = 0.0;
+        self.sliding = false; self.slide_offset = 0.0; self.last_wvx = 0.0;
+        self.lean = 0.0; self.lean_v = 0.0; self.squash = 0.0; self.squash_v = 0.0;
     }
 
     /// Apply the slide in whole columns; snow pushed past an end goes to `edge_loss`.
@@ -232,10 +273,16 @@ impl Pile {
         let max_peak = (HILL_HEIGHT * s.max_height).min(fits);
         let full = Pile::bell(max_peak).volume;
 
-        // 1. Take back the hill in front of the circle, exactly as laid.
+        // 1. Take back the hill in front of the circle, exactly as laid, if the circle still reaches
+        //    into the snow (a pointer that rose above it leaves the hill where it is).
         let lead = col(tx + dir as f32 * r) + dir;
+        let base0 = s.y - self.lift;
+        let touches = (col(tx - r)..=col(tx + r)).any(|c| {
+            let dx = sx + (c as f32 + 0.5) * COL_W - tx;
+            dx.abs() <= r && ty + (r * r - dx * dx).sqrt() > base0 + s.drop(c) - self.h[c as usize]
+        });
         let mut carried = 0.0f32;
-        if let Some((first, last)) = self.hill() {
+        if touches && let Some((first, last)) = self.hill() {
             let reach = 2 * (r / COL_W) as i32;
             let near = if dir > 0 { first <= lead + 2 && last >= lead - reach } else { last >= lead - 2 && first <= lead + reach };
             if near {

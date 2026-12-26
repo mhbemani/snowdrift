@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::model::Rect;
+use crate::physics::CORNER_RADIUS;
 use crate::snowpack::TrackedWindow;
 
 /// A monitor: physical rect and DPI scale.
@@ -84,11 +85,70 @@ pub fn energy_saver() -> bool {
     unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut s).is_ok() && s.SystemStatusFlag == 1 }
 }
 
-pub fn mouse(scale: f32) -> ((f32, f32), bool) {
+pub fn mouse(scale: f32) -> Option<((f32, f32), bool)> {
     let mut p = POINT::default();
-    unsafe { let _ = GetCursorPos(&mut p); }
+    unsafe { GetCursorPos(&mut p).ok()?; }
     let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
-    ((p.x as f32 / scale, p.y as f32 / scale), down)
+    Some(((p.x as f32 / scale, p.y as f32 / scale), down))
+}
+
+/// Hides the real pointer while the candy cane stands in for it, with the Magnification API's
+/// MagShowSystemCursor: documented, Windows 8+, no special rights (only the input transform needs
+/// UIAccess). It isn't reference-counted: the last call wins. Shown again when the cane ends, the
+/// snow pauses, the tray menu opens, on quit, and at every start (backstop in case an earlier run was
+/// killed mid-cane; Windows reportedly restores it then anyway, still to be checked on a real machine).
+pub struct CursorHider { ready: bool, hidden: bool }
+
+impl CursorHider {
+    pub fn new() -> CursorHider {
+        use windows::Win32::UI::Magnification::*;
+        let ready = unsafe { MagInitialize() }.as_bool();
+        if ready { unsafe { let _ = MagShowSystemCursor(true); } }
+        CursorHider { ready, hidden: false }
+    }
+
+    pub fn set(&mut self, hide: bool) {
+        use windows::Win32::UI::Magnification::MagShowSystemCursor;
+        if self.ready && hide != self.hidden && unsafe { MagShowSystemCursor(!hide) }.as_bool() { self.hidden = hide; }
+    }
+}
+
+impl Drop for CursorHider {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Magnification::*;
+        if self.ready { unsafe { let _ = MagShowSystemCursor(true); let _ = MagUninitialize(); } }
+    }
+}
+
+/// Whether a window still exists (on another virtual desktop or minimized counts), for keeping its snow.
+pub fn window_exists(id: isize) -> bool { unsafe { IsWindow(HWND(id as *mut _)).as_bool() } }
+
+/// Windows 11 rounds normal frames, except when maximized or snapped. DWM exposes a
+/// preference, not a measured radius. Older systems without this attribute have square frames.
+fn corner_radius(id: isize, scale: f32) -> f32 {
+    let hwnd = HWND(id as *mut _);
+    let mut pref = DWMWCP_DEFAULT;
+    unsafe {
+        if IsZoomed(hwnd).as_bool() || DwmGetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+            &mut pref as *mut _ as *mut _, std::mem::size_of_val(&pref) as u32).is_err() || pref == DWMWCP_DONOTROUND {
+            return 0.0;
+        }
+        // Resolve at run time so that older Windows 10 builds can still load Snowdrift.
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{s, w};
+        type Arranged = unsafe extern "system" fn(HWND) -> BOOL;
+        static ARRANGED: std::sync::OnceLock<Option<Arranged>> = std::sync::OnceLock::new();
+        let arranged = ARRANGED.get_or_init(|| {
+            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let f = GetProcAddress(user32, s!("IsWindowArranged"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Arranged>(f))
+        });
+        if arranged.is_some_and(|f| f(hwnd).as_bool()) { return 0.0; }
+        let radius = if pref == DWMWCP_ROUNDSMALL { 4.0 } else { CORNER_RADIUS };
+        // Convert this window's DIPs to the global coordinate system used by the overlays.
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { radius } else { radius * dpi as f32 / (96.0 * scale) }
+    }
 }
 
 // MARK: Windows
@@ -104,9 +164,10 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, _: HWND, id_object:
 /// down (windows are dragged with it) or as a 4 Hz fallback.
 pub struct Tracker {
     hooks: Vec<HWINEVENTHOOK>,
-    last: HashMap<isize, (Rect, f32, f32)>,
+    last: HashMap<isize, TrackedWindow>,
     windows: Vec<TrackedWindow>,
     last_poll: f64,
+    last_corners: f64,
     own_pid: u32,
     pub include_own: bool,              // tests only: track this process's own windows
     pub log: bool,                      // --log: print windows appearing, vanishing and jumping
@@ -125,7 +186,8 @@ impl Tracker {
         let hooks = ranges.iter().map(|(a, b)| unsafe {
             SetWinEventHook(*a, *b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         }).collect();
-        Tracker { hooks, last: HashMap::new(), windows: Vec::new(), last_poll: -1.0, own_pid: unsafe { GetCurrentProcessId() }, include_own: false, log: false }
+        Tracker { hooks, last: HashMap::new(), windows: Vec::new(), last_poll: -1.0, last_corners: -1.0,
+                  own_pid: unsafe { GetCurrentProcessId() }, include_own: false, log: false }
     }
 
     /// The windows, front to back, in global DIPs, with smoothed speeds.
@@ -140,27 +202,37 @@ impl Tracker {
         unsafe { let _ = EnumWindows(Some(each_window), LPARAM(&ctx as *const _ as isize)); }
 
         let mut next = HashMap::with_capacity(found.len());
+        // Query on appearance/resize, plus once a second for a DPI or preference change.
+        let refresh = now - self.last_corners >= 1.0;
+        if refresh { self.last_corners = now; }
         self.windows.clear();
         for (id, r) in found {
             let (mut vx, mut vy) = (0.0, 0.0);
-            if let Some((prev, pvx, pvy)) = self.last.get(&id) {
+            let previous = self.last.get(&id);
+            let radius = match previous {
+                Some(p) if !refresh && r.w == p.frame.w && r.h == p.frame.h => p.radius,
+                _ => corner_radius(id, scale),
+            };
+            if let Some(p) = previous && r.w == p.frame.w && r.h == p.frame.h {
                 // Two polls close together would divide by ~0: keep the last speed then.
+                // Resize (including maximize/restore) is not a throw.
                 if (0.005..0.1).contains(&dt) {
-                    vx = pvx * 0.5 + (r.x - prev.x) / dt * 0.5;
-                    vy = pvy * 0.5 + (r.y - prev.y) / dt * 0.5;
-                } else if dt < 0.005 { vx = *pvx; vy = *pvy; }
+                    vx = p.vx * 0.5 + (r.x - p.frame.x) / dt * 0.5;
+                    vy = p.vy * 0.5 + (r.y - p.frame.y) / dt * 0.5;
+                } else if dt < 0.005 { vx = p.vx; vy = p.vy; }
             }
             if vx.abs() + vy.abs() > 1.0 { DIRTY.store(true, Ordering::Relaxed); }   // moving: keep reading
             if self.log {
-                match self.last.get(&id) {
-                    None => println!("[{now:.2}] window {id:#x} ({}) appears at {:?}", class_of(id), r),
-                    Some((p, ..)) if (r.x - p.x).abs() + (r.y - p.y).abs() + (r.w - p.w).abs() + (r.h - p.h).abs() > 80.0 =>
+                match previous.map(|w| w.frame) {
+                    None => println!("[{now:.2}] window {id:#x} ({}) appears at {:?}, corner {radius:.1} DIP", class_of(id), r),
+                    Some(p) if (r.x - p.x).abs() + (r.y - p.y).abs() + (r.w - p.w).abs() + (r.h - p.h).abs() > 80.0 =>
                         println!("[{now:.2}] window {id:#x} ({}) jumps {:?} -> {:?} in {:.3} s (speed {vx:.0}, {vy:.0})", class_of(id), p, r, dt),
                     _ => {}
                 }
             }
-            next.insert(id, (r, vx, vy));
-            self.windows.push(TrackedWindow { id, frame: r, vx, vy });
+            let window = TrackedWindow { id, frame: r, vx, vy, radius };
+            next.insert(id, window);
+            self.windows.push(window);
         }
         if self.log { for id in self.last.keys().filter(|k| !next.contains_key(k)) { println!("[{now:.2}] window {id:#x} gone"); } }
         self.last = next;
@@ -188,7 +260,7 @@ pub fn dump_windows(scale: f32) {
             if rect.w < 40.0 || rect.h < 40.0 { return TRUE; }
             let mut kept: Vec<(isize, Rect)> = Vec::new();
             let ctx = (&mut kept as *mut Vec<(isize, Rect)>, GetCurrentProcessId(), false, scale);
-            each_window(hwnd, LPARAM(&ctx as *const _ as isize));
+            let _ = each_window(hwnd, LPARAM(&ctx as *const _ as isize));
             let why = if !kept.is_empty() { "kept".to_string() } else {
                 let mut w = Vec::new();
                 if IsIconic(hwnd).as_bool() { w.push("minimized"); }

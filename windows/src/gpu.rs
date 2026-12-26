@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::model::Rng;
 use crate::shaders::HLSL;
 
 /// One flake, written once (matches the HLSL `Flake`).
@@ -23,14 +24,14 @@ struct Uniforms { view: [f32; 2], time: f32, wind: f32, dt: f32, fade: f32, pad:
 /// An occluder: rect (x, y, w, h) and depth. 32 bytes, matches HLSL `Occ`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct Occ { pub r: [f32; 4], pub depth: f32, pub pad: [f32; 3] }
+pub struct Occ { pub r: [f32; 4], pub depth: f32, pub radius: f32, pub pad: [f32; 2] }
 
 /// One pile draw (matches the HLSL `Pile` cbuffer).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct PileDraw {
     pub origin: [f32; 2], pub col_w: f32, pub depth: f32, pub radius: f32, pub start_x: f32, pub width: f32,
-    pub count: u32, pub offset: u32, pub pad: [f32; 3],
+    pub count: u32, pub offset: u32, pub lean: f32, pub squash: f32, pub pad: f32,   // lean, squash: the wobble
 }
 
 /// One sprite of Santa's visit (matches the HLSL `Sprite`, 64 bytes): centre, half size (negative x
@@ -240,10 +241,18 @@ impl Gpu {
 }
 
 impl Gpu {
+    pub fn has_atlas(&self) -> bool { self.atlas.is_some() }
+
     /// Santa's sprite sheet exists only while a visit is on: decoded when one starts (~15 ms),
     /// freed after. True when it was just freed (the visit is over).
     pub fn want_atlas(&mut self, on: bool) -> bool {
-        if !on { return self.atlas.take().is_some(); }
+        if !on {
+            if self.atlas.is_none() { return false; }
+            // The D3D11 context holds its own reference until this slot is unbound.
+            unsafe { self.ctx.PSSetShaderResources(5, Some(&[None])); }
+            self.atlas = None;
+            return true;
+        }
         if self.atlas.is_none() && !self.atlas_failed {
             match load_atlas(&self.device) {
                 Ok(a) => self.atlas = Some(a),
@@ -255,7 +264,7 @@ impl Gpu {
 }
 
 /// The sprite atlas (assets/visit-atlas.png, embedded) decoded by Windows' image codecs (WIC) into
-/// premultiplied BGRA, as an immutable texture: 1024×1000, 4 MB of GPU memory.
+/// premultiplied BGRA, as an immutable texture (about 4 MB of GPU memory).
 fn load_atlas(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
@@ -270,6 +279,9 @@ fn load_atlas(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom)?;
         let (mut w, mut h) = (0u32, 0u32);
         conv.GetSize(&mut w, &mut h)?;
+        if [w as f32, h as f32] != crate::atlas::ATLAS_SIZE {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "sprite atlas size doesn't match atlas.rs"));
+        }
         let mut px = vec![0u8; (w * h * 4) as usize];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -284,17 +296,6 @@ fn load_atlas(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
         device.CreateShaderResourceView(&tex.unwrap(), None, Some(&mut srv))?;
         Ok(srv.unwrap())
     }
-}
-
-/// Small deterministic random generator (no dependency).
-pub struct Rng(u64);
-impl Rng {
-    pub fn new(seed: u64) -> Rng { Rng(seed | 1) }
-    pub fn next(&mut self) -> f32 {
-        self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
-        (self.0 >> 40) as f32 / (1u64 << 24) as f32
-    }
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * self.next() }
 }
 
 /// Draws one screen. Flakes are stateless GPU particles: written once, never touched by the CPU.
@@ -425,7 +426,7 @@ impl ScreenRenderer {
                 ctx.VSSetShaderResources(1, Some(&[gpu.heights.srv.clone()]));
                 for p in &scene.piles {
                     write_cbuffer(&ctx, &gpu.cb_pile, &[*p])?;
-                    ctx.DrawInstanced(4, p.count.saturating_sub(1).max(1), 0, 0);
+                    ctx.DrawInstanced(4, p.count, 0, 0);
                 }
             }
             // 3. Falling flakes, in front of everything.

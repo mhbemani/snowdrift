@@ -31,3 +31,8 @@ jobs:
         run: |                       # a GUI-subsystem exe: wait for it and pass its exit code on
           $p = Start-Process -FilePath target/x86_64-pc-windows-gnu/release/snowdrift.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
           exit $p.ExitCode
+      - name: Direct3D off-screen render (runtime shaders and sprites)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/x86_64-pc-windows-gnu/release/snowdrift.exe -ArgumentList '--render-test','render.bmp' -Wait -PassThru -NoNewWindow
+          exit $p.ExitCode
