@@ -302,8 +302,6 @@ final class Visit {
     private var lastPointer: SIMD2<Float>?
     private var cane: Cane?
     private var dust: [Dust] = []
-    /// Set by the controller each frame: the left mouse button is down (the cane's tap).
-    var mouseDown = false
     private var opened: [(Surprise, SIMD2<Float>, SurfaceKey)] = []   // waiting for the next frame (needs the snowpack)
     var cycleSurprises = false
     var forcedSurprise: Surprise?
@@ -335,6 +333,13 @@ final class Visit {
 
     var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty || !snowmen.isEmpty || !pieces.isEmpty || blizzardAt != nil
         || !pitches.isEmpty || wish != nil || cane != nil || !dust.isEmpty }
+
+    /// Run once to schedule the first visit, then sleep between visits. Check *before* stepping:
+    /// the last active frame still has to clear the layers, blizzard and pointer replacement.
+    func needsFrame(at time: Double) -> Bool {
+        guard let nextAt else { return true }
+        return isActive || ((enabled || requested) && time >= nextAt)
+    }
 
     /// The blizzard surprise, 0...1: fades in over 2 s, out over the last 4 (37.5 s in all). The renderer adds heavy,
     /// windy flakes by this much and the piles grow faster.
@@ -990,8 +995,8 @@ final class Visit {
             }
         }
         // A click: tap. The hook hits at 0.16 s: a burst, glitter and a puff of snow there.
-        if mouseDown && !c.wasDown { c.tapAt = now; c.burst = nil }
-        c.wasDown = mouseDown
+        if sp.mouseDown && !c.wasDown { c.tapAt = now; c.burst = nil }
+        c.wasDown = sp.mouseDown
         if c.burst == nil, now - c.tapAt >= 0.16, now - c.tapAt < 1 {
             let head = canePoint(c, Self.caneHead)
             c.burst = head

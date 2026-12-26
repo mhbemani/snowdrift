@@ -150,8 +150,9 @@ final class Controller: NSObject {
         busyNotice.onQuit = { NSApp.terminate(nil) }
         busyNotice.onNeverAgain = { [weak self] in self?.warnWhenBusy = false; self?.buildMenu() }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkLoad(); self?.readDock(); self?.measureCorners() }
+            MainActor.assumeIsolated { self?.refreshDesktop() }
         }
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         corners.log = snowpack.debugLog
         if snowpack.debugLog { print("corners: Screen Recording \(CornerProbe.allowed ? "allowed" : "not allowed")") }
@@ -170,6 +171,7 @@ final class Controller: NSObject {
                 let s = snowpack.screens[i], pacer = o.renderer.pacer
                 print("bench: screen \(i): \(Int(s.frame.width))×\(Int(s.frame.height)) pt, \(s.maxFPS) Hz, target \(pacer.target) fps, driver \(pacer.driver) Hz")
             }
+            let counters0 = LoadWatch.processCounters()
             let gpu0 = gpu.meter.snapshot(), cpu0 = LoadWatch.ownCPUSeconds(), start = CACurrentMediaTime()
             // Wrap the normal callback only during the run. `now` is the start of Snowpack.frame.
             let after = snowpack.afterFrame
@@ -184,12 +186,21 @@ final class Controller: NSObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [self] in
                 let dt = CACurrentMediaTime() - start, cpu = LoadWatch.ownCPUSeconds() - cpu0
                 let gpu1 = gpu.meter.snapshot(), mb = LoadWatch.footprintMB()
+                let counters1 = LoadWatch.processCounters()
                 for i in overlays.indices {
                     let drawn = gpu1.frames[i, default: 0] - gpu0.frames[i, default: 0]
                     print(String(format: "bench: screen %d: %d frames in %.2f s (%.2f fps)", i, drawn, dt, Double(drawn) / dt))
                 }
                 print(String(format: "bench: CPU %.2f%% of one core; Metal %.2f%%; footprint %.1f MiB (peak %.1f)",
                              cpu / dt * 100, (gpu1.seconds - gpu0.seconds) / dt * 100, mb.current, mb.peak))
+                if let a = counters0, let b = counters1 {
+                    if b.instructions > a.instructions {
+                        print(String(format: "bench: %.1f million instructions/s", Double(b.instructions - a.instructions) / dt / 1e6))
+                    }
+                    if b.energyNJ > a.energyNJ {
+                        print(String(format: "bench: estimated process power %.1f mW", Double(b.energyNJ - a.energyNJ) / dt / 1e6))
+                    }
+                }
                 if frames > 0 {
                     print(String(format: "bench: mean wall time per tick: snow %.1f µs, visits %.1f µs; %d surfaces", snowTime * 1e6 / Double(frames),
                                  visitTime * 1e6 / Double(frames), snowpack.surfaces.count))
@@ -200,14 +211,22 @@ final class Controller: NSObject {
         }
     }
 
+    private func refreshDesktop() {
+        if pauseReasons.isEmpty {
+            checkLoad()
+            readDock()
+            measureCorners()
+        } else if pauseReasons == [.off], appWindow?.needsReadings == true {
+            // System and Accuracy still show live readings with desktop snow off.
+            checkLoad()
+        }
+    }
+
     /// Precise Corners: every 2 s, windows seen for the first time get their corner measured once
     /// (nothing happens when no new window appeared).
     private func measureCorners() {
         let ids = snowpack.surfaces.compactMap { s -> CGWindowID? in if case .window(let id) = s.key { return id } else { return nil } }
-        guard CornerProbe.allowed || !snowpack.cornerProfiles.isEmpty else { return }
-        let existing = Set((CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [])
-            .compactMap { ($0[kCGWindowNumber as String] as? NSNumber).map { CGWindowID($0.uint32Value) } })
-        corners.update(ids, exists: { existing.contains($0) || ids.contains($0) }) { [weak self] in
+        corners.update(ids) { [weak self] in
             guard let self else { return }
             self.snowpack.cornerProfiles = self.corners.profiles
         }
@@ -365,7 +384,7 @@ final class Controller: NSObject {
 
     private func visitFrame(_ now: CFTimeInterval) {
         boostDuringSystemMotion(now)
-        visit.mouseDown = NSEvent.pressedMouseButtons & 1 != 0
+        guard visit.needsFrame(at: now) else { return }
         let previousAction = appWindow == nil ? nil : santaAction
         visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
         if let previousAction, previousAction != santaAction { appWindow?.refresh() }
@@ -402,6 +421,11 @@ final class Controller: NSObject {
 
     // MARK: Pause rules
 
+    var previewFPS: Int {
+        guard pauseReasons.isEmpty else { return 0 }
+        return ProcessInfo.processInfo.isLowPowerModeEnabled ? 15 : 30
+    }
+
     private func setPaused(_ reason: PauseReason, _ on: Bool) {
         if on { pauseReasons.insert(reason) } else { pauseReasons.remove(reason) }
         applyPause()
@@ -417,10 +441,14 @@ final class Controller: NSObject {
         }
         tracker.setRunning(!paused)
         if paused {                                                  // no frames: give the real pointer back
+            busyStreak = 0
+            lastLoad = nil
+            load = LoadWatch(meter: gpu.meter)                      // don't count a long pause as a busy sample
             visit.endCane()
             CursorHider.set(hidden: false)
             visitView.update(screens: snowpack.screens, hidden: true)
         }
+        appWindow?.refresh()     // the preview follows sleep, lock and Low Power Mode too
     }
 
     private func observeSystem() {
@@ -459,6 +487,7 @@ final class Controller: NSObject {
         dockTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshDock() }
         }
+        dockTimer?.tolerance = 1
     }
 
     private var dockTimer: Timer?
@@ -620,8 +649,11 @@ extension Controller: NSMenuDelegate, NSMenuItemValidation {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        visit.endCane()
         CursorHider.set(hidden: false)
+        guard visit.caneHotspot != nil else { return }
+        visit.endCane()
+        // Ending the cane here can leave no more frames scheduled to remove its sprite.
+        visitView.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
     }
 }
 

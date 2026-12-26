@@ -11,7 +11,7 @@ final class AppWindow: NSObject {
     private let model: AppModel
     private var window: NSWindow?
     private let onClose: () -> Void
-    private var closeObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
 
     init(controller: Controller, onClose: @escaping () -> Void) {
         model = AppModel(controller)
@@ -30,9 +30,13 @@ final class AppWindow: NSObject {
             w.setContentSize(NSSize(width: 860, height: 580))
             w.isReleasedWhenClosed = false
             // Not the window's delegate: AppKit kept the delegate (and so this object) alive after closing.
-            closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            let center = NotificationCenter.default
+            windowObservers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.closed() }
-            }
+            })
+            windowObservers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.visibilityChanged() }
+            })
             w.center()
             w.setFrameAutosaveName("SnowdriftWindow")
             window = w
@@ -41,6 +45,13 @@ final class AppWindow: NSObject {
         NSApp.mainMenu = Self.mainMenu()
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
+        visibilityChanged()
+    }
+
+    /// A covered, minimized or off-Space window doesn't need an animation clock.
+    private func visibilityChanged() {
+        let visible = window?.occlusionState.contains(.visible) == true
+        if model.visible != visible { model.visible = visible }
     }
 
     /// `--window-shots DIR`: each section of this window saved as a PNG (README pictures), drawn from
@@ -63,12 +74,12 @@ final class AppWindow: NSObject {
 
     /// Something changed (from the menu bar or a gift): redraw.
     func refresh() { model.objectWillChange.send() }
-    func refreshLoad() {
-        if model.pane == .system || model.pane == .access { refresh() }
-    }
+    var needsReadings: Bool { model.visible && (model.pane == .system || model.pane == .access) }
+    func refreshLoad() { if needsReadings { refresh() } }
 
     private func closed() {
-        if let o = closeObserver { NotificationCenter.default.removeObserver(o); closeObserver = nil }
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        windowObservers.removeAll()
         window?.toolbar = nil
         window?.contentViewController = nil
         window = nil
@@ -100,6 +111,7 @@ final class AppModel: ObservableObject {
     unowned let c: Controller
     /// The section shown (kept here: SwiftUI's @State needs macro plugins the command-line tools lack).
     var pane: Pane? = .home { willSet { objectWillChange.send() } }
+    var visible = false { willSet { objectWillChange.send() } }
     lazy var artwork = GiftArtwork.make()
     var update: Updates.State = .idle { willSet { objectWillChange.send() } }
     func checkForUpdates() {
@@ -179,7 +191,7 @@ private struct SnowPane: View {
         GeometryReader { geo in
             Form {
                 Section {
-                    SnowPreview(c, home: pane == .home)
+                    SnowPreview(c, home: pane == .home, fps: model.visible ? c.previewFPS : 0)
                         .frame(height: min(256, max(96, geo.size.height - (pane == .home ? 224 : 328))))
                 }
                 if pane == .look {

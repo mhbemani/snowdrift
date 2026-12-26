@@ -52,7 +52,7 @@ final class Snowpack {
     private var surfacesDirty = true
     private var lastSurfaceSampled: CFTimeInterval = -1
     private var lastMouse: SIMD2<Float>?
-    private var mouseWasDown = false
+    private(set) var mouseDown = false     // one sample for window drags and candy cane taps
 
     /// The blizzard surprise makes the piles grow faster (1 = normal).
     var growthBoost: Float = 1
@@ -145,9 +145,9 @@ final class Snowpack {
         let fdt = Float(min(dt, 0.05))
 
         // Windows are dragged with the mouse: poll them fast from the moment a button goes down.
-        let mouseDown = CGEventSource.buttonState(.combinedSessionState, button: .left)   // ~free
-        if mouseDown && !mouseWasDown { tracker.mouseWentDown() }
-        mouseWasDown = mouseDown
+        let wasDown = mouseDown
+        mouseDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        if mouseDown && !wasDown { tracker.mouseWentDown() }
 
         let (windows, sampled) = tracker.snapshot()
         let movingWindow = windows.contains { abs($0.velocity.dx) + abs($0.velocity.dy) > 1 }
@@ -255,10 +255,11 @@ final class Snowpack {
         // A window left the screen. Still there (another Space, minimized, app hidden): its snow is kept
         // for when it returns. Closed: its snow falls. One window-list query covers all that left.
         let gone = piles.keys.filter { if case .window = $0 { return !seen.contains($0) } else { return false } }
-        let existing = gone.isEmpty ? [] : Self.existingWindows()
+        guard !gone.isEmpty else { return }
+        let existing = WindowTracker.existingWindowIDs()
         for key in gone {
             guard case .window(let id) = key else { continue }      // Dock hidden in full screen keeps its snow
-            if existing.contains(id), let p = piles[key] {
+            if existing?.contains(id) ?? true, let p = piles[key] {
                 parked[id] = p
                 log("window \(key) left the screen but still exists: \(Int(p.mass)) pt² of snow kept for its return")
             } else if let p = piles[key], let s = lastSurfaces[key] {
@@ -269,17 +270,11 @@ final class Snowpack {
         }
     }
 
-    /// Every window that exists, on any Space (IDs only).
-    private static func existingWindows() -> Set<CGWindowID> {
-        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber).map { CGWindowID($0.uint32Value) } })
-    }
-
     /// Every 10 s: drop kept snow whose window has been closed meanwhile.
     private func pruneParked(_ now: CFTimeInterval) {
         guard !parked.isEmpty, now - lastParkCheck > 10 else { return }
         lastParkCheck = now
-        let existing = Self.existingWindows()
+        guard let existing = WindowTracker.existingWindowIDs() else { return }
         parked = parked.filter { existing.contains($0.key) }
     }
 

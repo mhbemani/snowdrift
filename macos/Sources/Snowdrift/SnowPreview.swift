@@ -5,12 +5,14 @@ import SwiftUI
 struct SnowPreview: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let enabled, showSnow, windows, dock, ground, shading, wobble: Bool
+    private let fps: Int
     private let density, wind, scale, depth: Double
     private let snow: Color
     private let cleared: Date?
     static let sky = Color(red: 0.13, green: 0.19, blue: 0.31)
 
-    init(_ c: Controller, home: Bool) {
+    init(_ c: Controller, home: Bool, fps: Int) {
+        self.fps = fps
         enabled = c.snowOn
         showSnow = enabled || !home
         windows = c.onWindows
@@ -28,8 +30,8 @@ struct SnowPreview: View {
     }
 
     var body: some View {
-        let still = !enabled || reduceMotion
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { clock in
+        let still = fps == 0 || reduceMotion
+        TimelineView(.animation(minimumInterval: 1.0 / Double(max(1, fps)), paused: still)) { clock in
             Canvas { context, size in
                 let t = still ? 0 : clock.date.timeIntervalSinceReferenceDate
                 // After Clear All Snow, show fresh snow building back up at preview speed.
@@ -50,7 +52,7 @@ struct SnowPreview: View {
         .accessibilityHidden(true)
     }
 
-    /// The still wallpaper is separate from the 30 Hz canvas.
+    /// The still wallpaper is separate from the animated canvas.
     private func landscape(_ ctx: inout GraphicsContext, _ size: CGSize) {
         let w = size.width, h = size.height
         let horizon = Color(red: 0.27, green: 0.36, blue: 0.55)
@@ -116,14 +118,19 @@ struct SnowPreview: View {
         if dock { mound(&ctx, on: tray, height: pile * 0.8) }
         guard showSnow else { return }
         let count = Int(min(140, max(40, w * h / 1200)) * density)
-        for i in 0..<count {
-            let seed = Double(i) * 12.9898, r = sin(seed) * 43758.5453
-            let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
-            let start = cos(seed) * 43758.5453
-            let y = (t * speed + (start - floor(start)) * (h + 10)).truncatingRemainder(dividingBy: h + 10) - 5
-            let drift = wind * (y + 5) / speed + sin(t * 0.8 + seed) * 4
-            let x = ((r - floor(r)) * w + drift + w + 8).truncatingRemainder(dividingBy: w + 8) - 4
-            ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: d, height: d)), with: .color(snow.opacity(0.5 + Double(i % 4) * 0.16)))
+        // One fill per opacity instead of up to 252 separate Canvas draws per frame.
+        for group in 0..<4 {
+            var flakes = Path()
+            for i in stride(from: group, to: count, by: 4) {
+                let seed = Double(i) * 12.9898, r = sin(seed) * 43758.5453
+                let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
+                let start = cos(seed) * 43758.5453
+                let y = (t * speed + (start - floor(start)) * (h + 10)).truncatingRemainder(dividingBy: h + 10) - 5
+                let drift = wind * (y + 5) / speed + sin(t * 0.8 + seed) * 4
+                let x = ((r - floor(r)) * w + drift + w + 8).truncatingRemainder(dividingBy: w + 8) - 4
+                flakes.addEllipse(in: CGRect(x: x, y: y, width: d, height: d))
+            }
+            ctx.fill(flakes, with: .color(snow.opacity(0.5 + Double(group) * 0.16)))
         }
     }
 

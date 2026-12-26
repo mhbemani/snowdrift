@@ -44,6 +44,19 @@ final class WindowTracker: @unchecked Sendable {
         shared.withLock { ($0.windows, $0.time) }
     }
 
+    /// Window lifetimes across Spaces, including minimized windows. Read just the IDs without
+    /// converting every window's properties to a Swift Dictionary. A failed query isn't a close.
+    static func existingWindowIDs() -> Set<CGWindowID>? {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as NSArray?
+        else { return nil }
+        var ids = Set<CGWindowID>()
+        ids.reserveCapacity(list.count)
+        for case let window as NSDictionary in list {
+            if let id = window[kCGWindowNumber] as? NSNumber { ids.insert(id.uint32Value) }
+        }
+        return ids
+    }
+
     /// Called by the renderer when a mouse button goes down: switch to fast polling right away.
     func mouseWentDown() {
         queue.async { [self] in if running && !fast { setFast(true); poll() } }

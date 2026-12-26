@@ -301,6 +301,14 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
         fail.append("settle: flakes should fall to the screen edge with all piles off")
     }
     if Visit.Surprise.allCases.reduce(0, { $0 + $1.chance }) != 100 { fail.append("gifts: odds do not add up to 100%") }
+    let automatic = Visit()
+    if automatic.needsFrame(at: 1) { automatic.frame(now: 1, snowpack: sp, wind: 0) }
+    let due = 1 + Visit.firstVisit.upperBound * 60
+    if automatic.needsFrame(at: 2) || !automatic.needsFrame(at: due) {
+        fail.append("visits: the first flight didn't sleep until its scheduled time")
+    }
+    automatic.enabled = false
+    if automatic.needsFrame(at: due) { fail.append("visits: automatic visit woke while disabled") }
     for surprise in Visit.Surprise.allCases {
         let visit = Visit()
         visit.enabled = false
@@ -308,10 +316,11 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
         var opened: [Visit.Surprise] = []
         visit.onSurprise = { opened.append($0) }
         visit.sendNow(at: 1)
+        if visit.needsFrame(at: 0.5) { fail.append("visits: manual visit started too early") }
         var t = 0.0
         while t < 20 && visit.clickable.isEmpty {
             t += 1.0 / 30
-            visit.frame(now: t, snowpack: sp, wind: 24)
+            if visit.needsFrame(at: t) { visit.frame(now: t, snowpack: sp, wind: 24) }
         }
         guard let gift = visit.clickable.first else { fail.append("gifts: \(surprise) never landed"); continue }
         visit.open(gift.id)
@@ -319,6 +328,7 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
         let start = t + 0.05
         var items: [Visit.Item] = []
         func sample(_ age: Double) {
+            guard visit.needsFrame(at: start + age) else { fail.append("visits: slept during \(surprise)"); return }
             visit.frame(now: start + age, snowpack: sp, wind: 24)
             visit.items(into: &items)
         }

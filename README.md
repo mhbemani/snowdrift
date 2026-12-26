@@ -98,7 +98,7 @@ cd macos && swift run -c release Snowdrift
 | Option | Meaning |
 |---|---|
 | `--seconds N` | quit automatically after N seconds |
-| `--bench N` | warm up for 3 seconds, measure the live overlay for N seconds, print each display's target and completed FPS plus CPU, Metal time and memory, then quit |
+| `--bench N` | warm up for 3 seconds, measure the live overlay for N seconds, print each display's target and completed FPS plus CPU, Metal time, memory and (where available) instructions/s and estimated process power, then quit |
 | `--fps F` | target per display, 1–120 (default 60); limited by that display and Low Power Mode, temporarily raised during Space switches |
 | `--debug` | outline tracked windows and the Dock estimate (cyan top edge = snow surface), print stats on quit |
 | `--lead L` | predict window positions L frames ahead, 0–5 (default 1) |
@@ -117,7 +117,7 @@ cd macos && swift run -c release Snowdrift
 
 **The macOS window** (next release): choose ❄ → Open Snowdrift… or open the app again while it runs. While the window is open Snowdrift has a Dock icon and app menu. Close it to return to the menu bar. The ❄ menu keeps the quick actions: Open Snowdrift…, Snow on/off, Clear All Snow, Send Santa Now and Quit.
 
-- **Home, Snow and Appearance** share a miniature desktop. Try different snowfall, wind, colour, flake size, depth, shading and motion settings. Choose whether snow settles on windows, the Dock and the screen bottom. With desktop snow off, Snow and Appearance show a still sample. Reduce Motion also keeps the preview still.
+- **Home, Snow and Appearance** share a miniature desktop. Try different snowfall, wind, colour, flake size, depth, shading and motion settings. Choose whether snow settles on windows, the Dock and the screen bottom. With desktop snow off, Snow and Appearance show a still sample. Reduce Motion also keeps the preview still. The preview pauses when the window is hidden or minimized, and runs at up to 15 fps in Low Power Mode.
 - **Santa & Gifts** sets the visit frequency and shows your illustrated collection, including each surprise’s odds and how many you’ve found. Santa’s Encore from older versions counts toward gifts opened, separately from candy canes. You can send Santa even with automatic visits off. Gifts still land with all three snow surfaces off.
 - **Accuracy** offers two optional permissions: Accessibility for the Dock’s exact size and Screen Recording to measure each window’s corner once. Each is offered once. Nothing is saved or sent.
 - **System** has Launch at Login, Show in Menu Bar, Hide from Screen Sharing, live resource usage and Warn When Mac Is Busy. If the CPU or GPU stays at 85% or more for 10 seconds, a notice shows what Snowdrift uses and offers to quit it, then stays quiet for 30 minutes.

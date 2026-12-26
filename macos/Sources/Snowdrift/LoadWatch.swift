@@ -66,6 +66,17 @@ final class LoadWatch {
         return s(u.ru_utime) + s(u.ru_stime)
     }
 
+    /// --bench only. Instructions help compare the same workload at different CPU clock speeds.
+    /// Energy is the kernel's estimate for this process, not the whole Mac's battery drain.
+    static func processCounters() -> (instructions: UInt64, energyNJ: UInt64)? {
+        var info = rusage_info_v6()
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0) }
+        }
+        guard result == 0 else { return nil }
+        return (info.ri_instructions, info.ri_energy_nj)
+    }
+
     /// The GPU's "Device Utilization %" from the IORegistry (Apple and Intel GPUs report it).
     private static func systemGPU() -> Double? {
         var it: io_iterator_t = 0

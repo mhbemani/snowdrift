@@ -18,6 +18,7 @@ final class CornerProbe {
     /// Measured corners: drop (pt) at d = i + 0.5 pt from the window's side; [] = square corner.
     private(set) var profiles: [CGWindowID: [Float]] = [:]
     private var tried = Set<CGWindowID>()                // measured or failed: never captured twice
+    private var lastPrune: CFTimeInterval = 0
     private var busy = false
     var log = false
 
@@ -26,13 +27,23 @@ final class CornerProbe {
     static func requestAccess() { _ = CGRequestScreenCaptureAccess() }
 
     /// Called with the windows on screen now: measures the ones never seen (one batch at a time) and
-    /// forgets closed ones. `done` runs after a batch.
-    func update(_ ids: [CGWindowID], exists: (CGWindowID) -> Bool, done: @escaping () -> Void) {
-        profiles = profiles.filter { exists($0.key) }
-        tried = tried.filter { exists($0) }
-        guard Self.allowed, !busy else { return }
+    /// forgets closed ones. `done` publishes changes after pruning or measuring.
+    func update(_ ids: [CGWindowID], done: @escaping () -> Void) {
+        guard !busy else { return }
+        // Only ask WindowServer about other Spaces if a previously seen window is missing.
+        // A minimized window can stay there for hours: use the same cadence as parked snow.
+        let now = CACurrentMediaTime()
+        if !tried.isEmpty, now - lastPrune >= 10, !tried.isSubset(of: ids) {
+            lastPrune = now
+            if let existing = WindowTracker.existingWindowIDs() {
+                tried.formIntersection(existing.union(ids))
+                let before = profiles.count
+                profiles = profiles.filter { tried.contains($0.key) }
+                if profiles.count != before { done() }
+            }
+        }
         let new = ids.filter { !tried.contains($0) }
-        guard !new.isEmpty else { return }
+        guard !new.isEmpty, Self.allowed else { return }
         busy = true
         tried.formUnion(new)
         Task { @MainActor in
