@@ -129,7 +129,7 @@ struct SnowPreview: View {
 
     private func mound(_ ctx: inout GraphicsContext, on rect: CGRect, height: Double, lean: Double = 0) {
         guard height > 0 else { return }
-        let x0 = rect.minX + 4, x1 = rect.maxX - 4, y = rect.minY
+        let x0 = Double(rect.minX) + 4, x1 = Double(rect.maxX) - 4, y = Double(rect.minY)
         var path = Path()
         path.move(to: CGPoint(x: x0, y: y + 1))
         for i in 0...48 {
