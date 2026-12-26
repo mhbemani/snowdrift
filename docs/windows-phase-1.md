@@ -18,7 +18,12 @@ portable `snowdrift.ini`. The settings window and update checker (M12) come in P
 **Local checks (2026-12-26):** the x64 Windows GNU release build cross-compiled on macOS
 with Rust 1.100.1. The [portable runner](../windows/README.md#development-checks) passed the
 [`--selftest` scenarios](../windows/src/selftest.rs). All nine HLSL entry points compiled with
-glslang. Windows execution, including the Direct3D 11 runtime shader compiler, is pending.
+glslang.
+
+**Windows CI (2026-12-27):** the [Windows job](https://github.com/mhbemani/snowdrift/actions/runs/52015076843/job/160826122476)
+passed the release build, self-test and Direct3D 11 off-screen render, including runtime shader
+compilation. The log confirms the graphics device and BMP outputs. The tracker, visual review,
+performance measurements and interactive desktop checks still need the test laptop.
 
 ## Regression checks
 
