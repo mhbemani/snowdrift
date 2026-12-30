@@ -76,7 +76,8 @@ final class VisitView {
         // A resting gift doesn't change for seconds (it only wiggles every ~5 s): don't touch the
         // layers then, so the window server doesn't recomposite an unchanged picture 60 times a second.
         if items == drawn && !(panels.isEmpty && buttons.isEmpty) { return }
-        drawn = items
+        // Keep both buffers: a blink or wave changes the list on consecutive frames.
+        defer { swap(&drawn, &items) }
         replacesPointer = false
         let pointerScreen = visit.caneHotspot.flatMap { p in screens.firstIndex { $0.frame.contains(p) } }
         // Which screen each item is on (by its centre).

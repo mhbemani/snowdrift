@@ -6,7 +6,7 @@ let shaderSource = """
 using namespace metal;
 
 struct Flake { float y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands; };  // static
-struct Uniforms { float2 viewSize; float time; float wind; float dt; float fade; float tintR, tintG, tintB, flakeScale, shading, pad; };   // fade: the blizzard's extra flakes
+struct Uniforms { float2 viewSize; float time; float wind; float dt; float fade; float tintR, tintG, tintB, flakeScale, shading, birthCount, epoch, pad; };
 static float3 tint(constant Uniforms &u) { return float3(u.tintR, u.tintG, u.tintB); }   // the snow's colour
 struct VOut { float4 pos [[position]]; float2 uv; float alpha; float soft; };
 
@@ -22,18 +22,22 @@ static float hash01(uint a, uint b) {
 }
 
 // Closed-form flake position at time t. `cycle` = which trip down the screen this is.
-static float2 flakePos(Flake f, uint iid, float t, constant Uniforms &u, thread uint &cycle) {
+static float2 flakePos(Flake f, uint iid, float t, constant Uniforms &u, thread uint &cycle, thread float &birth) {
     float span = u.viewSize.y + 20.0;
-    float d    = f.y0 + f.fall * t;                    // total distance fallen
+    float prior = f.fall * u.epoch;
+    float trips = floor(prior / span);
+    float initial = f.y0 + (prior - trips * span);
+    float d    = initial + f.fall * t;
     float c    = floor(d / span);
+    cycle = uint(trips + c);
+    birth = (c * span - initial) / f.fall;
     float y    = d - c * span - 10.0;
     // Start further left by however far the wind carries this flake during its trip, so a strong
     // wind doesn't leave the left of the screen bare.
     float windSpan = max(u.wind, 0.0) * span / f.fall;
-    float x    = hash01(iid, uint(c)) * (u.viewSize.x + 40.0 + windSpan) - 20.0 - windSpan
+    float x    = hash01(iid, cycle) * (u.viewSize.x + 40.0 + windSpan) - 20.0 - windSpan
                + u.wind * (y + 10.0) / f.fall                         // drift during this trip
-               + f.swayAmp * sin(t * f.swayFreq + f.phase);
-    cycle = uint(c);
+               + f.swayAmp * sin(t * f.swayFreq + (u.epoch * f.swayFreq + f.phase));
     return float2(x, y);
 }
 
@@ -45,25 +49,44 @@ vertex VOut flakeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                         const device Flake *flakes [[buffer(0)]],
                         constant Uniforms &u [[buffer(1)]],
                         constant float *maps [[buffer(2)]],
-                        device uint *state [[buffer(3)]]) {
+                        device uint *state [[buffer(3)]],
+                        constant float *history [[buffer(4)]]) {
     Flake f = flakes[iid];
     uint cycle;
-    float2 p = flakePos(f, iid, u.time, u, cycle);
+    float birth;
+    float2 p = flakePos(f, iid, u.time, u, cycle, birth);
     int ix = mapIndex(p.x, u.viewSize.x);
     float land = maps[ix], ground = maps[512 + ix];
     // The only per-flake state: state[i] = trip number + 1 if the flake landed on that trip.
     // Set only when a flake *crosses* a surface line this frame, so a window that appears or
     // rises over flakes doesn't swallow them: they were already past, in front of its face.
-    // Written here in the vertex shader (Apple GPUs allow it), so no extra compute pass.
-    if (vid == 0 && f.lands > 0.5 && p.y >= land && p.y - f.fall * u.dt < land) state[iid] = cycle + 1;
-    bool landed = f.lands > 0.5 && state[iid] == cycle + 1;
+    // Vertices can run in any order. All four decide this crossing from geometry;
+    // only vertex 0 records it, and no vertex reads that record until a later frame.
+    bool landed = false;
+    if (f.lands > 0.5) {
+        if (p.y >= land && p.y - f.fall * u.dt < land) {
+            landed = true;
+            if (vid == 0) state[iid] = cycle + 1;
+        } else {
+            landed = state[iid] == cycle + 1;
+        }
+    }
     // Fade over the last few points above a line, so a flake melts into the pile instead of popping.
     float fade = clamp((ground + 1.0 - p.y) / 3.0, 0.0, 1.0);
     if (f.lands > 0.5 && p.y <= land) fade *= clamp((land + 1.0 - p.y) / 3.0, 0.0, 1.0);
     if (landed) fade = 0.0;
+    if (u.birthCount > 0.0) {
+        // This timestamp is constant for the entire trip. The last flakes can land
+        // naturally, and a fresh flurry can only enter from the top of the screen.
+        float count = u.birthCount * history[int(floor(birth)) & 255];
+        if (float(iid) + 0.5 > count) fade = 0.0;
+    }
     VOut o;
     float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;            // triangle-strip quad
-    o.pos = fade > 0.0 ? toNDC(p + corner * f.size * u.flakeScale * 0.5, u.viewSize) : float4(2, 2, 2, 1);
+    // Collapse hidden flakes at their own centre. A distant clip-space sentinel
+    // could stretch a single mismatched corner into a screen-length white streak.
+    float radius = fade > 0.0 ? f.size * u.flakeScale * 0.5 : 0.0;
+    o.pos = toNDC(p + corner * radius, u.viewSize);
     o.uv = corner; o.alpha = f.alpha * fade * u.fade; o.soft = f.soft;
     return o;
 }

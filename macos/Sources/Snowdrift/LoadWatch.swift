@@ -19,10 +19,9 @@ final class GPUMeter: Sendable {
 
 /// Every 2 s: how busy the whole Mac is (CPU of all cores, the GPU's own utilization figure) and what
 /// Snowdrift itself uses (CPU as a share of one core, GPU time of its drawing, memory). All of it is
-/// readable without permissions. Costs one kernel call, one IORegistry read and one task_info a poll.
-@MainActor
-final class LoadWatch {
-    struct Sample {
+/// readable without permissions. IORegistry can stall; sample away from the main render loop.
+actor LoadWatch {
+    struct Sample: Sendable {
         var systemCPU: Double                 // %, all cores
         var systemGPU: Double?                // %, nil if the GPU doesn't report it
         var ownCPU: Double                    // % of one core

@@ -8,11 +8,13 @@
 //   --debug       outline tracked windows + Dock estimate, print stats on quit (includes --log)
 //   --log         print why snow leaves a window
 //   --santa S     send Santa S seconds after start (otherwise he comes every 20–45 minutes)
+//   --snowman-demo    put a snowman on the desktop immediately, without opening a gift
+//   --natural-demo    try a short flurry, clearing and restart without saving the setting
 //   --santa-every S  a visit every S seconds, for testing (only one sleigh flies at a time)
 //   --surprise-cycle  each opened gift brings the next surprise in turn (tests; normally a weighted roll)
 //   --auto-open S     landed gifts open themselves after S seconds (tests)
 //   --surprise NAME   every gift brings this surprise: snowman, blizzard, snowball, wish or cane (tests)
-//   --snapshots D save the visit's layers as PNGs in folder D every 1.5 s (for tests)
+//   --snapshots D save the visit's layers as PNGs in folder D every 0.2 s (for tests)
 //   --busy-at P   count CPU or GPU at P% as busy (default 85), to see the busy notice in tests
 //   --selftest    check the physics invariants and exit
 //   --pile-test F draw sample piles off-screen with the real shaders, save them 4× magnified as PNG F
@@ -29,6 +31,8 @@ struct Options {
     var bench: Double?
     var santa: Double?
     var santaEvery: Double?
+    var snowmanDemo = false
+    var naturalDemo = false
     var surpriseCycle = false
     var autoOpen: Double?
     var surprise: String?
@@ -49,6 +53,8 @@ struct Options {
         bench = value("--bench").map { min(3600, max(1, $0)) }
         santa = value("--santa").map { min(3600, max(0, $0)) }
         santaEvery = value("--santa-every").map { min(3600, max(1, $0)) }
+        snowmanDemo = args.contains("--snowman-demo")
+        naturalDemo = args.contains("--natural-demo")
         surpriseCycle = args.contains("--surprise-cycle")
         autoOpen = value("--auto-open").map { min(600, max(0, $0)) }
         if let i = args.firstIndex(of: "--surprise"), i + 1 < args.count { surprise = args[i + 1] }
@@ -93,7 +99,7 @@ if options.log { setvbuf(stdout, nil, _IOLBF, 0) }      // --log lines arrive as
 let tracker = WindowTracker(debug: options.log)
 let dock = DockInfo()
 let snowpack = Snowpack(tracker: tracker, dock: dock, screens: currentScreens(),
-                        lead: options.leadFrames / Double(options.fps), rateScale: options.snowRate,
+                        lead: options.leadFrames / Double(options.fps), rateScale: options.selfTest ? 1 : options.snowRate,
                         pointsPerCm: pointsPerCentimetre())
 snowpack.debugLog = options.log
 CursorHider.log = options.log
@@ -117,7 +123,9 @@ guard let device = MTLCreateSystemDefaultDevice() else { fatalError("Snowdrift n
 let controller: Controller
 do {
     controller = try Controller(gpu: try GPU(device: device, debug: options.debug), dock: dock, snowpack: snowpack,
-                                tracker: tracker, fps: options.fps, screens: currentScreens, benchmarking: options.bench != nil)
+                                tracker: tracker, fps: options.fps, screens: currentScreens,
+                                testRun: options.bench != nil || options.snowmanDemo || options.naturalDemo,
+                                naturalDemo: options.naturalDemo)
 } catch {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
 }
@@ -128,6 +136,7 @@ if let dir = options.windowShots { controller.windowShots(to: dir) }
 if let p = options.busyAt { controller.busyThreshold = p }
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }
+controller.snowmanDemo = options.snowmanDemo
 controller.testSurprises(cycle: options.surpriseCycle, autoOpen: options.autoOpen, only: options.surprise)
 controller.snapshotDir = options.snapshots
 

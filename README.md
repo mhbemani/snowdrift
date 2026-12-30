@@ -1,21 +1,23 @@
 # Snowdrift ❄️
 
-[![Build](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml/badge.svg)](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Build](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml) [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-Snow that falls over your whole desktop (macOS and Windows), piles up on your windows and the Dock or taskbar, and reacts to your mouse and to windows you move, with physics close to real life. Now and then Santa flies over and parachutes a gift onto one of your windows; click it for a surprise.
+Snow falls across your desktop and piles up on windows, the Dock or the taskbar. Push it with your pointer, flick a window to shake it loose, or click a gift when Santa drops by. The snow lets your clicks pass through.
 
-Built to run all day, so it is designed for the lowest possible CPU and memory use.
+**[Download for macOS · 1.3.0](https://github.com/mhbemani/snowdrift/releases/download/v1.3.0/Snowdrift-1.3.0.zip)** · **[Download for Windows · 1.1.0](https://github.com/mhbemani/snowdrift/releases/download/windows-v1.1.0/Snowdrift-windows-1.1.0.zip)** · [Installation](#install) · [All releases](https://github.com/mhbemani/snowdrift/releases)
 
-> macOS 1.2.2 and Windows 1.1 are out: download from [Releases](../../releases).
+## New in [1.3.0 for macOS](docs/macos-1.3-release-notes.md)
 
-| | |
+Choose **❄ → Open Snowdrift…** to try [weather presets](#weather-presets-macos), let [Natural snowfall](#natural-snowfall-macos) drift into a clear spell, or browse your gift collection. Snowmen follow your pointer and wave. [Smart Battery Saver](#smart-battery-saver-macos) slows the snow automatically when you unplug.
+
+| Home · Winter Evening | Santa & Gifts · sample collection |
 |---|---|
-| ![Home: a live preview and quick controls](docs/images/window-home.png) | ![Appearance: snow colour, flake size, depth](docs/images/window-look.png) |
-| ![Santa & Gifts: visits and your collection](docs/images/window-santa.png) | ![Accuracy: the two optional permissions](docs/images/window-access.png) |
+| ![A miniature desktop and four weather choices](docs/images/window-weather.png) | ![All five gift illustrations and their chances](docs/images/window-santa.png) |
 
-*The macOS window in development for the next release. Pictures made by the app itself: `--window-shots DIR`.*
+More screenshots: [Natural snowfall](docs/images/window-natural.png) · [Appearance](docs/images/window-look.png) · [Accuracy](docs/images/window-access.png) · [Light mode](docs/images/window-home.png)
 
-## Status
+<details>
+<summary>Development milestones and test reports</summary>
 
 | Milestone | What | State |
 |---|---|---|
@@ -31,21 +33,28 @@ Built to run all day, so it is designed for the lowest possible CPU and memory u
 | M9 | Softer snow (smoothed, shaded piles; window snow that leans, sloshes and bounces; powder on fast pushes), snow kept across Spaces, a notice when the Mac is busy | ✅ macOS 1.2 · Windows next |
 | M10 | Exact Dock (Accessibility, opt-in), Apple's continuous window corners (measured) | ✅ macOS 1.2.1 · Windows next |
 | M11 | Precise Corners (each window's own corner, measured once; Screen Recording, opt-in), snow tucked behind its window's corners, snow that stays on through Space switches | ✅ macOS 1.2.2 · Windows next |
-| M12 | The Snowdrift window (sidebar: Home, Snow, Appearance, Santa & Gifts, Accuracy, System, About), snow colour / flake size / depth / where it settles, how often Santa comes, Check for Updates, a shorter ❄ menu | ✅ macOS on `main` · next release |
+| M12 | Settings window, live preview, gift collection and manual update checks | ✅ macOS 1.3 |
+| M13 | [Living snowmen](docs/living-snowmen.md): blinking, watching the pointer and waving hello | ✅ macOS 1.3 |
+| M14 | [Weather presets](#weather-presets-macos): Gentle Snowfall, Winter Evening, Snowstorm and Custom | ✅ macOS 1.3 |
+| M15 | [Smart Battery Saver](#smart-battery-saver-macos): automatic desktop and preview frame limits on battery | ✅ macOS 1.3 |
+| M16 | [Natural snowfall](#natural-snowfall-macos): slow changes in intensity, occasional clear spells and a gradual return | ✅ macOS 1.3 |
 
-See the [original plan](docs/Snowdrift-Starter-Sheet.pdf), [macOS 1.3 checks](docs/macos-1.3.md) and [Windows plan](docs/windows-plan.md).
+See the [original plan](docs/Snowdrift-Starter-Sheet.pdf), [macOS 1.3 checks](docs/macos-1.3.md), [Phase 3 preview checks](docs/phase-3.md) and [Windows plan](docs/windows-plan.md).
 
-## How it stays light
+</details>
+
+<details>
+<summary>How the snow physics, rendering and power management work</summary>
 
 - **Stateless GPU particles.** Snow falls at terminal velocity, so each flake's position is a closed-form function of time computed in the vertex shader. The CPU never loops over flakes: one time value and one draw call per frame.
 - **Static GPU data.** Flake data is uploaded once at startup and never touched again.
 - **1x drawables, 2 buffers.** Flakes are soft dots, so the overlay renders at 1x instead of Retina 2x with 2 drawables instead of 3: about 4x less GPU memory per screen.
-- **Adaptive window polling on its own thread.** Reading the window list costs ~1 ms and can wait ~10 ms, so it never runs on the render thread. It polls 4 times a second when idle and every frame only while the mouse is down or something just moved.
+- **Adaptive window polling on its own thread.** Reading the window list costs ~1 ms and can wait ~10 ms. The tracker polls four times a second when idle. While dragging or just after a move it polls up to 60 times a second, or 30 or 20 under the corresponding power limit.
 - **Piles grow from a rate, not from flakes.** The GPU moves every flake; the CPU only knows how many land per second (~9) and adds snow as random bumps on whatever surface is exposed. A pile stops growing at 60% of its max height *on average*, so it stays lumpy.
 - **Snow that settles by itself.** Piles are height maps with a sand-pile rule at 20 Hz, but every spot has its own random stickiness (0.7–2× the normal slope limit). Slumping stops on its own within seconds, keeps natural bumps, and can't build towers; piles at rest cost nothing.
-- **Occlusion for free.** Windows are drawn into a depth buffer only, so snow on a window behind another is hidden by the GPU. On Apple GPUs that depth buffer is memoryless (tile memory, no RAM).
+- **Snow behind windows.** The GPU draws window shapes into a depth buffer to hide the snow behind them. On macOS, even windows that can't collect snow still hide it. Covered parts of a pile reappear when uncovered. On Apple GPUs the depth buffer uses tile memory only.
 - **Jitter-proof window physics.** Window positions are sampled at 60 Hz out of sync with WindowServer, so a steady 400 pt/s drag reads as 3, 10, 6, 7, 3, 11 pt steps and "acceleration" swings ±10,000 pt/s². So a window's snow is one slab tested against where free-flying snow would be (position-based, with one sample of tolerance): it rides along, hops on a stop, and only breaks apart on a fast flick. Sideways, static and kinetic friction act on a smoothed window speed: no slip from jitter, a slide on a sudden stop. Every rule was replayed on measured window motion before it shipped, and `--selftest` keeps it that way.
-- **Flakes remember landing in the shader.** One number per flake, written by the flake vertex shader itself, so there's no extra GPU pass.
+- **Flakes remember landing in the shader.** Each corner checks the same crossing. One corner records the landing for later frames, so there's no extra GPU pass. [Why this prevents diagonal flashes](docs/phase-3.md#preview-4--diagonal-white-flash--2026-12-28).
 - **Lumps fade by real distance.** Falling lumps thin out and are gone within 6–7 cm, measured with the display's physical size.
 - **Dock without permissions.** The Dock's platter is computed the way the Dock lays itself out: icon size and items give its natural width (59 pt per icon at size 55), and when that doesn't fit the screen minus 40 pt per side it shrinks to fit. Checked against four measured Docks on two displays (within 1 pt); it follows the Dock as apps launch, quit, or get pinned.
 - **A plow that only touches what it touches.** The cursor is a 10 pt circle following its real path; snow it passes through gathers into a gentle rounded hill that travels with it as its own layer (no eating or leaving bits of the snow under it). A full hill takes no more snow, and stops whole against a screen edge.
@@ -57,33 +66,36 @@ See the [original plan](docs/Snowdrift-Starter-Sheet.pdf), [macOS 1.3 checks](do
 - **Space switches.** A window the system moves (coming back from another Space or a full-screen app) carries its snow locked on until it stops, and the frame rate goes up for those moments.
 - **No permissions needed, no network.** By default only window rectangles are read (no titles, no pixels). It goes online only when you click Check for Updates (one request to GitHub's public release list; nothing about your Mac is sent). Precise Dock (Accessibility) and Precise Corners (Screen Recording) are optional; each is offered once, and nothing is saved or sent.
 
-Measured on an Apple Silicon Mac with piles: about 2–5% of one CPU core (depends on system load) and 20–50 MB of memory at 60 fps.
+In [two runs on an M2](docs/macos-1.3.md#release-retest--2026-12-31), ordinary snowfall at 60 fps used 5.09–6.30% of one CPU core and about 37 MiB of memory. Results vary with display, power mode and window activity.
+
+</details>
 
 ## Install
 
 ### macOS
 
-1. Download `Snowdrift-1.2.2.zip` from [Releases](../../releases) and unzip it.
-2. Move **Snowdrift.app** to your Applications folder.
-3. Open it. The first time, macOS says it can't check the app (it's signed by me, not notarized by Apple):
-   open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. You only do this once.
-4. A ❄ appears in the menu bar. Turn on **Launch at Login** there if you want it every day.
+1. Download [Snowdrift-1.3.0.zip](https://github.com/mhbemani/snowdrift/releases/download/v1.3.0/Snowdrift-1.3.0.zip) and unzip it.
+2. Quit any running copy from the ❄ menu. Move **Snowdrift.app** to Applications, replacing the previous version. Settings and gifts from 1.2.x carry over.
+3. Open the app. It's ad-hoc signed and not notarized. If macOS blocks the first launch, go to **System Settings → Privacy & Security → Open Anyway** and confirm.
+4. Choose **❄ → Open Snowdrift…** in the menu bar. To start it automatically, turn on **System → Launch at Login**.
 
 Works on Apple Silicon and Intel Macs with macOS 14 or later. It needs no permissions (two optional ones make the Dock and corners exact) and uses no network (except Check for Updates, when you click it).
 
 ### Windows
 
-1. Download `Snowdrift-windows-1.1.0.zip` from [Releases](../../releases) and unzip it anywhere (it's portable: one exe, nothing to install).
+1. Download [Snowdrift-windows-1.1.0.zip](https://github.com/mhbemani/snowdrift/releases/download/windows-v1.1.0/Snowdrift-windows-1.1.0.zip) and unzip it anywhere (it's portable: one exe, nothing to install).
 2. Double-click **Snowdrift.exe**. The first time, Windows SmartScreen may say it protected your PC (the exe isn't code-signed): click **More info → Run anyway**.
-3. A ❄ appears in the tray (bottom-right; under **^** if hidden): the same menu as on the Mac. Tick **Launch at Login** there if you want it every day.
+3. Open the ❄ tray menu (bottom-right; under **^** if hidden) to change settings or enable **Launch at Login**. Windows 1.1 uses the tray rather than the Mac settings window.
 
 Windows 11 (Windows 10 should work), x64, any DirectX 11.1 graphics. Settings are kept in `snowdrift.ini` next to the exe. To remove it: untick Launch at Login, quit, delete the folder.
 
 ## Build
 
 ```bash
-macos/scripts/build-app.sh 1.2.2      # → macos/dist/Snowdrift.app and Snowdrift-1.2.2.zip (universal, ad-hoc signed by its identifier, so permissions survive updates)
+macos/scripts/build-app.sh 1.3.0   # → macos/dist/Snowdrift.app and macos/dist/Snowdrift-1.3.0.zip
 ```
+
+For the exact source of the macOS release, use the [v1.3.0 tag](https://github.com/mhbemani/snowdrift/tree/v1.3.0). For Windows, see the [Windows build instructions](windows/README.md#development-checks).
 
 With a paid Apple developer account, set `SIGN_ID="Developer ID Application: …"` before running it (then notarize the zip with `notarytool`).
 
@@ -99,12 +111,14 @@ cd macos && swift run -c release Snowdrift
 |---|---|
 | `--seconds N` | quit automatically after N seconds |
 | `--bench N` | warm up for 3 seconds, measure the live overlay for N seconds, print each display's target and completed FPS plus CPU, Metal time, memory and (where available) instructions/s and estimated process power, then quit |
-| `--fps F` | target per display, 1–120 (default 60); limited by that display and Low Power Mode, temporarily raised during Space switches |
+| `--fps F` | target per display, 1–120 (default 60); limited by the display and power settings, temporarily raised during Space switches only at normal power |
 | `--debug` | outline tracked windows and the Dock estimate (cyan top edge = snow surface), print stats on quit |
 | `--lead L` | predict window positions L frames ahead, 0–5 (default 1) |
 | `--snowrate R` | pile growth speed multiplier (default 1; 20 to see piles fast) |
 | `--log` | print why snow leaves a window (tracking, slab breaking, sliding) |
 | `--santa S` | send Santa S seconds after start |
+| `--snowman-demo` | start with a snowman on the Dock or screen edge; gifts opened during this test run don't count toward the collection |
+| `--natural-demo` | speed up one weather cycle (heavier, thinning, clear and snowing again) without saving the switch or counting test gifts |
 | `--santa-every S` | a visit every S seconds, for testing |
 | `--surprise NAME` / `--surprise-cycle` | every gift brings that surprise (snowman, blizzard, snowball, wish, cane) / each in turn, for testing |
 | `--auto-open S` | landed gifts open themselves after S seconds (and snowmen get pushed over 3 s later), for testing |
@@ -113,17 +127,57 @@ cd macos && swift run -c release Snowdrift
 | `--window-shots DIR` | save each section of the window as a PNG in DIR (the README pictures), then quit |
 | `--busy-at P` | count CPU or GPU at P% as busy (default 85), to see the busy notice |
 | `--pile-test F` | draw sample piles off-screen with the real shaders and save them 4× magnified as PNG `F` |
-| `--selftest` | check snow physics, display pacing, update selection, gift landings, all five surprises and the cane’s pointer timing, then exit |
+| `--selftest` | check snow physics, window overlap (including Metal pixels when available), weather presets, natural snowfall, display pacing, battery limits, update selection, gift landings, all five surprises, snowman reactions and the cane’s pointer timing, then exit |
 
-**The macOS window** (next release): choose ❄ → Open Snowdrift… or open the app again while it runs. While the window is open Snowdrift has a Dock icon and app menu. Close it to return to the menu bar. The ❄ menu keeps the quick actions: Open Snowdrift…, Snow on/off, Clear All Snow, Send Santa Now and Quit.
+## Using Snowdrift on macOS
 
-- **Home, Snow and Appearance** share a miniature desktop. Try different snowfall, wind, colour, flake size, depth, shading and motion settings. Choose whether snow settles on windows, the Dock and the screen bottom. With desktop snow off, Snow and Appearance show a still sample. Reduce Motion also keeps the preview still. The preview pauses when the window is hidden or minimized, and runs at up to 15 fps in Low Power Mode.
+Choose **❄ → Open Snowdrift…** or open the app again while it runs. While the window is open Snowdrift has a Dock icon and app menu. Close it to return to the menu bar. The ❄ menu keeps the quick actions: Open Snowdrift…, Snow on/off, Clear All Snow, Send Santa Now and Quit.
+
+- **Home, Snow and Appearance** share a miniature desktop. Pick a weather preset on Home or adjust snowfall, wind, colour, flake size, depth, shading and motion individually. Choose whether snow settles on windows, the Dock and the screen bottom. With desktop snow off or Reduce Motion on, the preview shows a still sample. It pauses when the window is hidden or minimized, and runs at up to 15 fps in Low Power Mode.
 - **Santa & Gifts** sets the visit frequency and shows your illustrated collection, including each surprise’s odds and how many you’ve found. Santa’s Encore from older versions counts toward gifts opened, separately from candy canes. You can send Santa even with automatic visits off. Gifts still land with all three snow surfaces off.
 - **Accuracy** offers two optional permissions: Accessibility for the Dock’s exact size and Screen Recording to measure each window’s corner once. Each is offered once. Nothing is saved or sent.
-- **System** has Launch at Login, Show in Menu Bar, Hide from Screen Sharing, live resource usage and Warn When Mac Is Busy. If the CPU or GPU stays at 85% or more for 10 seconds, a notice shows what Snowdrift uses and offers to quit it, then stays quiet for 30 minutes.
+- **System** has Smart Battery Saver, Launch at Login, Show in Menu Bar, Hide from Screen Sharing, live resource usage and Warn When Mac Is Busy. If the CPU or GPU stays at 85% or more for 10 seconds, a notice shows what Snowdrift uses and offers to quit it, then stays quiet for 30 minutes.
 - **About** shows the version and lets you check for updates.
 
 Settings are remembered. Displays can be plugged in, removed or rearranged while it runs. The overlay never catches clicks; only a landed gift does (a hand cursor shows over it).
+
+### Weather presets (macOS)
+
+Choose a preset on **Home** to change the weather on all displays. You can preview a preset with **Desktop snow** off, then turn it on when you're ready.
+
+| Preset | Snowfall | Wind | Colour | Flake size | Pile depth |
+|---|---|---|---|---|---|
+| Gentle Snowfall | Light | Calm | Pure white | Small | Thin |
+| Winter Evening | Medium | Breeze | Moonlight | Medium | Medium |
+| Snowstorm | Heavy | Windy | Pure white | Large | Deep |
+
+**Custom** restores your last manual settings, even after a restart. Changing any of the five controls above while a preset is active saves the edited combination as your new Custom weather. Presets keep existing piles and change how deep new snow can grow. They leave settling surfaces, shading, window motion and Santa's schedule alone.
+
+### Natural snowfall (macOS)
+
+Turn on **Snow → Natural snowfall** to let snow ease up or get heavier around the Light, Medium or Heavy setting you picked. The switch is off by default and works with every preset.
+
+The weather usually holds for 8–16 minutes between changes. Each change takes a few minutes. After several changes, the snowfall dwindles to just a few flakes, stops for a while, then starts again at the top of the screen. When the sky is clear, Snowdrift keeps the last picture until something changes. You can still push snow, move windows and receive gifts.
+
+Try a faster cycle from `macos/` (about two minutes on a 1080p screen):
+
+```sh
+swift run -c release Snowdrift --natural-demo --seconds 120
+```
+
+### Smart Battery Saver (macOS)
+
+**System → Smart Battery Saver** is on by default. The line under the switch shows the current power source and frame limit. Plugging in restores normal pacing automatically. Snowdrift keeps your weather, existing piles and visits in place.
+
+| Power source | Desktop snow | Visible preview |
+|---|---|---|
+| External power | Normal speed (60 fps by default) | Up to 30 fps |
+| Battery above 20% or charge unknown | Up to 30 fps | Up to 15 fps |
+| Battery at 20% or less | Up to 20 fps | Still image |
+
+Turning the switch off restores normal pacing on battery. macOS Low Power Mode still caps the desktop at 30 fps and the preview at 15 fps. The lower limit wins, even during Space switches. Snowdrift listens for power changes and checks again on wake. It doesn't poll the battery or change macOS power settings.
+
+### Santa and gifts
 
 **Santa's visit:** every 20–45 minutes (first one 8–20 minutes after start) a sleigh and four reindeer cross the top third of a screen. 40% of the time the gift goes to the exposed top of a window picked at random, otherwise to the Dock (or taskbar) or the bottom of the screen; it lands on the snow there, rides its window, and fades after 10 minutes if nobody opens it. Clicking it brings one surprise:
 
@@ -137,7 +191,15 @@ Settings are remembered. Displays can be plugged in, removed or rearranged while
 
 ![Seven snowmen with different heights, faces and twig arms. One waves and another holds a snowball.](docs/images/snowmen.png)
 
-*Snowmen in the next release (macOS and Windows).* Each has its own proportions, gaze, coal eyes and carrot. Each arm gets one of five twig shapes, its own length and a resting angle. The same twigs wave, throw a snowball and tumble with the middle ball when you push the snowman over. Scarves (20%), hats (12%) and buttons (25%) are independent, so just over half come without accessories.
+Each snowman has its own proportions, gaze, coal eyes and carrot. Each arm gets one of five twig shapes, its own length and a resting angle. The same twigs wave, throw a snowball and tumble with the middle ball when you push the snowman over. Scarves (20%), hats (12%) and buttons (25%) are independent, so just over half come without accessories.
+
+![A snowman waves, looks both ways and blinks](docs/images/living-snowman.png)
+
+**Living snowmen (macOS 1.3).** Move the pointer in an arc just above a snowman. Its eyes and carrot follow you, and it waves as you approach. Move away and it settles back into its original pose. The snowball thrower does this too after the throw. Reduce Motion keeps standing snowmen still. Try it for a minute from `macos/`:
+
+```sh
+swift run -c release Snowdrift --snowman-demo --seconds 60
+```
 
 ## Code
 
@@ -149,6 +211,9 @@ macOS files, under `macos/Sources/Snowdrift/` unless noted:
 |---|---|
 | `main.swift` | startup, validated command-line options |
 | `Controller.swift` | menu bar, settings, pause rules, displays, Dock refresh |
+| `Weather.swift` | preset conditions, saved selection and manual snow settings |
+| `NaturalSnowfall.swift` | gradual intensity changes and the history of flakes entering the sky, shared by every display |
+| `BatterySaver.swift` | active power source, battery notifications and frame limits |
 | `AppWindow.swift`, `SnowPreview.swift`, `GiftArtwork.swift` | the Snowdrift window (SwiftUI), miniature desktop and illustrated collection |
 | `Snowpack.swift` | coordinates the snow: surfaces, piles, window motion, plow, growth, lumps, landing maps |
 | `Model.swift` | surfaces, lumps, piles and the per-pile physics (slab, friction, plow hill, slumping) |
@@ -158,6 +223,7 @@ macOS files, under `macos/Sources/Snowdrift/` unless noted:
 | `CornerProbe.swift` | Precise Corners: each window's corner, measured once; the permission offer |
 | `Renderer.swift`, `Shaders.swift` | Metal: shared GPU setup, per-screen drawing, the shaders |
 | `Visit.swift` | Santa's visit: schedule, the team's motion and ropes, the gift's fall, landing and ride |
+| `SnowmanMotion.swift` | pointer tracking, blinks, greeting waves and throwing poses |
 | `VisitView.swift`, `VisitAtlas.swift` | draws the visit with Core Animation; the sprite sheet (generated) |
 | `SelfTest.swift` | `--selftest` |
 | `macos/scripts/build-app.sh` | universal `.app`, signing, release zip |
@@ -188,4 +254,6 @@ Windows: Rust · Direct3D 11 · DirectComposition · HLSL (runtime-compiled) · 
 
 ## License
 
-[MIT](LICENSE)
+Copyright © 2026 mhbemani. Snowdrift is free software under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`), without warranty. You may use it commercially. If you distribute modified versions, you must follow the GPL, including its corresponding-source requirements for binaries.
+
+Code previously published under MIT remains available under those terms. See [NOTICE](NOTICE) for the original license and the transition point.

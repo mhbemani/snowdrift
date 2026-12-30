@@ -1,9 +1,163 @@
-# Snowdrift for macOS: 1.3 development checks
+# Snowdrift for macOS: 1.3.0 release checks
 
-Last release: **1.2.2**. The settings window, illustrated collection, varied snowmen and
-per-display frame pacing are in development. Windows has a [separate checklist](windows-phase-1.md).
+[macOS 1.3.0](https://github.com/mhbemani/snowdrift/releases/tag/v1.3.0) includes the
+[Phase 3 features](phase-3.md), settings window and diagonal flash fix.
+See the [release notes](macos-1.3-release-notes.md). Windows has a [separate checklist](windows-phase-1.md).
 
-## Build and test checks, 2026-12-27
+**Final ZIP:** `Snowdrift-1.3.0.zip`, SHA-256
+`0e9667c46b9d6cd14d94d3a9322382bef64c7895518789da95f3d64257dd4fec`.
+The final package adds `LICENSE` and `NOTICE` inside the app and is re-signed with the
+same designated requirement. The machine code of both slices matches the tested candidate.
+After extraction, strict signature verification, `--selftest` and `--pile-test` passed on
+Apple Silicon and under Rosetta. The earlier candidate checksum below is for comparison only.
+
+## Release retest · 2026-12-31
+
+**Functional checks passed locally. Ordinary snowfall still exceeds the 3% CPU goal.**
+Tested on an M2, macOS 27.3.1, one 1920×1080 display at 75 Hz, external power.
+
+- **Package:** rechecked the [1.3.0 ZIP below](#macos-130-candidate--2026-12-28) against its
+  recorded SHA-256. The extracted app passed strict signature verification, `--selftest`
+  and `--pile-test` on arm64 and with the x86_64 slice under Rosetta. Both slices target
+  macOS 14. A clean universal build from the candidate sources with Swift 6.4.2 also passed signature
+  verification and the native self-test. All 29 macOS files matched the development tree.
+- **Direct upgrade:** verified GitHub's 1.2.2 download against the published digest, then
+  used copies of 1.2.2 and 1.3.0 re-signed with one disposable identifier. Five gifts
+  (including two retired Encores) became six after one delivery in 1.2.2 and seven after
+  one in 1.3.0. Two more launches retained the counts, Heavy snow, Calm wind, automatic
+  visits off, sharing protection off and busy warnings off. Reviewed all seven settings
+  panes in light and dark appearances. About showed 1.3.0.
+
+The live measurements used re-signed copies of the extracted app with isolated preferences,
+Medium snow, Breeze wind, Smart Battery Saver on and a three-second warm-up. CPU is a
+percentage of one core. The stress run used `--snowrate 60 --santa-every 15 --auto-open 0.5
+--surprise-cycle` and opened 14 gifts across all five surprises without changing saved counts.
+
+| Workload | Completed fps | CPU | System CPU | Footprint (peak MiB) |
+|---|---:|---:|---:|---:|
+| Snow only, 60 s | 59.99 | 6.30% | 27.0% | 36.8 (36.9) |
+| Snow only, 35 s | 60.00 | 5.09% | 22.5% | 36.7 (37.0) |
+| Home open, 30 s | 59.72 | 9.62% | 19.9% | 67.7 (75.6) |
+| Fast accumulation and visits, 240 s | 60.00 | 9.85% | 15.2% | 48.2 (52.3) |
+
+Median footprint per minute in the stress run was 43, 48, 48 and 48 MiB. With **75 fps
+requested** in separate runs, the last 15 two-second readings averaged 9.52% of a core on
+1.2.2 and 9.24% on 1.3.0 (system CPU 31.7% and 31.1%). Only 1.3.0 reports completed fps
+(74.98). These samples do not establish a performance improvement.
+
+- **Pointer:** one immediate visibility reading after a cane expired was false. An independent
+  process saw the pointer return on natural expiry and by 25 ms after quitting mid-cane.
+  A temporary test build reproduced a false immediate reading after a successful show call;
+  the pointer was visible at 100 ms on all six checks across fade, menu, pause and sleep.
+- **Temporary test build:** simulated 58%, 20%, 21% and external power produced 29.64,
+  20.23, 30.00 and 59.99 fps, preserving the ground pile. Simulated display sleep and
+  disconnection stopped rendering, weather progression and window polling. Reconnecting
+  resumed drawing. A manual pause survived wake. Ten settings open/close cycles returned
+  to menu-bar mode; paused CPU after close was 0.04% over five seconds. The login status
+  query completed and the live GitHub update check reported no newer version.
+
+See [remaining hardware checks](#remaining-hardware-checks) and [GitHub Actions](https://github.com/mhbemani/snowdrift/actions/workflows/build.yml) for coverage beyond this machine.
+
+## macOS 1.3.0 candidate · 2026-12-28
+
+The candidate used stable settings and the existing collection. For the final package,
+run `macos/scripts/build-app.sh 1.3.0` from the repo root at `v1.3.0`. This produces
+`macos/dist/Snowdrift.app` and `macos/dist/Snowdrift-1.3.0.zip`.
+
+- **ZIP verified:** `598bb0fa4cfba0e593165501fc7ff48c20167d6cafb2e7bb8b6d6974aac976b2`
+  (SHA-256). Extracted the archive with `ditto`. `codesign --verify --strict` passed and
+  the ad-hoc designated requirement matches the published 1.2.2 and local 1.2.3 builds.
+  Both `arm64` and `x86_64` target macOS 14. `--selftest` and `--pile-test` passed on M2.
+- **Upgrade:** re-signed disposable copies of the published 1.2.2, hotfix 1.2.3 and extracted
+  1.3.0 with one test identifier. Three wishes and two retired Encores became eight gifts after
+  opening one manual snowman delivery on each version. The 1.3 window showed two of five
+  current surprises found, eight gifts opened, two retired Encores and no canes. Two relaunches
+  preserved those counts, Heavy snow, Calm wind, automatic visits off, sharing protection off
+  and busy warnings off. Checked all seven `--window-shots` panes, including About → 1.3.0.
+
+### Changes since Preview 5
+
+- **Stacked displays:** previously an upper ledge could take lower-screen landings, and
+  falling lumps used the first screen at their x coordinate. The landing maps and renderer
+  now check the supporting edge's height. Falling lumps check where the step started, so
+  they can land even after overshooting the seam. `--selftest` failed in both display orders
+  before the change. It now passes with a 75 Hz screen above an offset 60 Hz screen and a
+  simulated 20 fps step. This is a synthetic test.
+- **Full-screen windows:** a rectangular window that covers the entire area below the menu
+  bar can hide all the piles. In that case Metal skips both the window masks and the piles.
+  The simulation continues. Off-screen tests check that a pile in front still shows, and that
+  a one-point gap at the bottom reveals exactly one row of ground snow.
+- **Check for Updates:** the new comparison treats `1.3.0-preview.5` as older than `v1.3.0`.
+  Only three-part numeric Mac tags qualify. The regression test includes Windows, beta and
+  malformed tags. The existing Preview 5 ZIP predates the fix.
+- **Battery:** fast window polling follows the 30/20 fps power limits, with the same
+  velocity smoothing half-life. A click still requests a sample immediately. Stationary
+  windows still use four samples per second.
+
+### Landing-map cost
+
+The simulation now borrows the two arrays for each screen once per rebuild and reuses
+the standard corner cut. In a temporary release harness on an M2, each row below exercised
+2,500 simulation steps on a 1470×956 pt display with the renderer and window polling off.
+The ground-only case cleared the pile each step. The others moved the first of several
+overlapping windows. The final landing-height sums matched in each pair.
+
+| Forced rebuild | Before (µs CPU/step) | Candidate (µs CPU/step) | Instructions/step, before → after |
+|---|---:|---:|---:|
+| Ground only | 32.5 | 4.8 | 441k → 89k |
+| One window | 39.4 | 9.5 | 500k → 142k |
+| Six windows | 59.4 | 24.3 | 726k → 323k |
+| Sixteen windows | 80.1 | 41.3 | 955k → 475k |
+
+These numbers measure a forced rebuild. On a still desktop, most frames reuse the map.
+
+### Battery checks
+
+Two 60-second runs of the extracted 1.3 executable on an unplugged M2 MacBook Air,
+1470×956 pt at 60 Hz, Medium snow, Breeze wind, settings closed. Each used a disposable
+bundle ID, automatic visits off, a three-second warm-up and `--bench 60 --log`.
+
+| Saver | Completed fps | CPU (one core) | Metal time | Peak MiB | Million instructions/s | Process mW | Window polls¹ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| On, 53% charge | 29.80 | 4.73% | 0.39% | 31.3 | 56.1 | 8.3 | 597 |
+| Off, 52% charge | 60.01 | 4.91% | 0.61% | 31.0 | 56.1 | 7.8 | 308 |
+
+¹ Poll counts include warm-up. The first run logged 44 windows leaving the tracked list;
+the second logged none. Mean system CPU was 31% and 27%, respectively. Both runs exceeded
+the 3% target. Don't use these two runs to estimate battery savings.
+
+The [battery comparison script](../macos/scripts/bench-battery.sh) gave a closer match at
+60 fps with a full-screen app, one tracked window, one surface, 50% charge and 134 polls
+per run. Both builds completed 59.98 fps over 30 seconds:
+
+| Saver off | CPU (one core) | System CPU | Snow tick¹ | Million instructions/s | Process mW | Metal time |
+|---|---:|---:|---:|---:|---:|---:|
+| Preview 5 | 6.80% | 10.3% | 33.4 µs | 56.7 | 4.2 | 1.95% |
+| 1.3.0 | 6.44% | 9.4% | 17.4 µs | 53.4 | 4.3 | 9.68% |
+
+¹ Mean wall time in the simulation. The candidate executed about 6% fewer instructions/s.
+Metal command-buffer times fluctuated as in [Preview 5](phase-3.md#on-battery--m2-macbook-air-1470956-pt-60-hz).
+With the saver **on**, 1.3.0 completed 30.01 fps at 3.88% CPU, 30.2 million instructions/s
+and 2.5 mW (136 polls, 9.4% system CPU). A separate 20-second run reached 2.91% at 30 fps,
+but the CPU goal isn't met consistently. Power figures estimate the process only.
+
+In a separate test build, a moving AppKit panel triggered 20 and 30 polls/s in stable
+five-second segments with simulated 19% and 55% charge. The 95th-percentile difference
+from the scripted position was 2.5 and 1.9 pt, respectively. Other segments had large
+stalls, also seen with the previous tracker. Verify actual window drags on a quiet desktop.
+
+### Where to profile next
+
+Earlier temporary builds isolated the frame loop. At 60 fps, simulation without Metal
+submissions used 13.7 million instructions/s; skipping physics but still drawing used 52.4
+million/s. A sample showed substantial time in display timing and drawable acquisition. An
+experimental `CAMetalDisplayLink` path still used 56.6–57.3 million instructions/s at 60 fps
+versus 56.8–58.2 million/s with `MTKView`, and raised footprint from about 31 to 42 MiB.
+The candidate keeps `MTKView`, including the ability to skip acquiring a drawable under a
+clear sky. For further work, compare presentation cost at equal completed frame rates,
+window activity and power mode. Record system load and instruction rate as well as CPU.
+
+## Earlier development builds · 2026-12-27
 
 - Release builds for Apple Silicon and Intel, targeting macOS 14. Execution was on Apple Silicon.
 - [GitHub Actions on `59a0f11`](https://github.com/mhbemani/snowdrift/actions/runs/52016364919)
@@ -101,6 +255,29 @@ quiet desktop on battery, recording both actual fps and system load (`--log`).
 
 ## Repeat locally
 
+Check the archive that will go to testers, after extraction. Run from the repository root:
+
+```sh
+archive=macos/dist/Snowdrift-1.3.0.zip
+shasum -a 256 "$archive"
+qa=$(mktemp -d)
+ditto -x -k "$archive" "$qa"
+app="$qa/Snowdrift.app"
+exe="$app/Contents/MacOS/Snowdrift"
+codesign --verify --strict --verbose=2 "$app"
+codesign -d -r- "$app"
+lipo -archs "$exe"
+otool -arch all -l "$exe" | grep minos
+"$exe" --selftest
+"$exe" --pile-test "$qa/piles.png"
+```
+
+For a matched comparison, quit Snowdrift, unplug the Mac, leave the same windows on screen
+and avoid moving them. From the repo root, `macos/scripts/bench-battery.sh "$app" 60` runs
+the extracted app in a disposable copy with Smart Battery Saver on, then off. The script
+uses fresh preferences and removes its copy and test settings on exit. Check the reported
+targets: macOS Low Power Mode still applies even with the app's saver off.
+
 From `macos/`, with other Snowdrift instances closed. On supported Macs `--bench` also
 reports instructions/s and average process power in mW, from changes in `ri_instructions`
 and `ri_energy_nj` over the measurement interval. These counters are read twice per run.
@@ -117,7 +294,7 @@ shots=$(mktemp -d)
 "$exe" --window-shots "$shots"
 ```
 
-## Before release
+## Remaining hardware checks
 
 - Try two physical displays at different scales and refresh rates. Change just the refresh rate,
   switch Spaces, then unplug one display. Inspect piles and verify the cursor across the seam,
@@ -125,5 +302,7 @@ shots=$(mktemp -d)
 - Check the preview with the system Reduce Motion setting, actual Launch at Login after logging
   back in, and both permission grant/revoke flows. Check power use on battery and sleep/wake
   on a MacBook with the lid closed and reopened.
-- Build and verify the universal app and ZIP with `scripts/build-app.sh` when ready to release.
-  The script recreates `macos/dist/`.
+- Confirm the [landing fix](phase-3.md#preview-4--diagonal-white-flash--2026-12-28) with
+  someone who saw the original flash. Check on an Intel Mac if one is available.
+- Repeat the ZIP checks after any rebuild. On the Phase 3 branch, preview builds use a
+  versioned folder and separate preferences. Older branches recreate the whole `macos/dist/` folder.

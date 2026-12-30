@@ -255,6 +255,11 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     if Updates.newer(than: "1.2.2", in: tags)?.0 != "1.10.0" { fail.append("updates: 1.10.0 not seen as newest") }
     if Updates.newer(than: "1.10.0", in: tags) != nil { fail.append("updates: offered an update to the newest version") }
     if Updates.newer(than: "1.2.2", in: [(tag: "windows-v2.0.0", url: site)]) != nil { fail.append("updates: offered a Windows release") }
+    let candidates = ["v1.2.3", "v1.4.0-beta.1", "v1.4.x", "v1.4.0.0", "v1..5", "v2.0"].map { (tag: $0, url: site) }
+    if Updates.newer(than: "1.3.0-preview.5", in: candidates) != nil { fail.append("updates: offered a downgrade or an invalid tag") }
+    let stable = candidates + [(tag: "v1.3.0", url: site)]
+    if Updates.newer(than: "1.3.0-preview.5", in: stable)?.0 != "1.3.0" { fail.append("updates: missed the stable release after a preview") }
+    if Updates.newer(than: "1.3.0", in: stable) != nil { fail.append("updates: offered the installed stable release again") }
 
     // 8. Lumps fade: full at the start, gone at their reach.
     var lump = Clump(x: 0, y: 0, vx: 0, vy: 0, mass: 1, size: 3, gk: 1, reach: 300)
@@ -286,6 +291,282 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     }
     if climbs == 0 || lands == 0 || wrong > 0 { fail.append("stride: body tilt wrong in \(wrong) of \(climbs + lands) samples") }
     fail += checkGifts(snowpack)
+    fail += checkSnowmen(snowpack)
+    fail += checkWeather(snowpack)
+    fail += checkNaturalSnowfall(snowpack)
+    fail += checkWindowOcclusion(snowpack)
+    fail += checkStackedDisplays(snowpack)
+    return fail
+}
+
+/// Two displays share an x range, but only one has a ledge. A falling lump can
+/// overshoot the seam by several points in a single low-battery frame.
+@MainActor private func checkStackedDisplays(_ sp: Snowpack) -> [String] {
+    let upper = ScreenInfo(frame: CGRect(x: 0, y: -480, width: 800, height: 480), menuBar: 24, dockThickness: 0, maxFPS: 75)
+    let lower = ScreenInfo(frame: CGRect(x: -160, y: 0, width: 960, height: 600), menuBar: 24, dockThickness: 0)
+    let ledge = TrackedWindow(id: 900003, frame: CGRect(x: 100, y: -280, width: 400, height: 150), velocity: .zero)
+    let key = SurfaceKey.window(ledge.id)
+    var failures: [String] = []
+    for top in 0...1 {
+        let bottom = 1 - top
+        sp.resetScreens(top == 0 ? [upper, lower] : [lower, upper])
+        sp.setSettle(windows: true, dock: false, ground: true)
+        for i in sp.screens.indices { sp.setLandingRate(0, screen: i) }
+        func step(_ t: Double) { sp.frame(now: t, snapshot: ([ledge], t), pointer: .zero) }
+        step(1)
+        if sp.exposedSpans(key, screen: top).isEmpty || !sp.exposedSpans(key, screen: bottom).isEmpty ||
+           sp.maps[bottom].prefix(Physics.mapSize).contains(where: { $0 != 600 }) {
+            failures.append("displays: upper ledge took landings from the lower display (top \(top))")
+        }
+        sp.sprinkle(x: 650, y: -2, vx: 0, vy: 100, mass: 2)
+        sp.sprinkle(x: 300, y: 598, vx: 0, vy: 100, mass: 2)
+        step(1.05)
+        for i in sp.screens.indices where abs((sp.piles[.ground(i)]?.mass ?? 0) - 2) > 0.01 {
+            failures.append("displays: missed ground \(i) on stacked displays (top \(top))")
+        }
+        sp.clearAll()
+    }
+    return failures
+}
+
+/// Exercise several real weather fronts, including the time that the last few flakes need
+/// to reach the ground. No real-time waits, display access or preference changes.
+@MainActor private func checkNaturalSnowfall(_ sp: Snowpack) -> [String] {
+    var sky = NaturalSnowfall()
+    sky.setDisplayHeight(1080)
+    sky.setMode(.natural)
+    var heavy = false, sparse = false, clears = 0, restarts = 0
+    var lastChange = 0, changing = false, clearedAt = 0
+    for second in 1...(8 * 3600) {
+        let before = sky.strength
+        sky.advance(by: 1)
+        let level = sky.strength
+        if !(0...NaturalSnowfall.peak).contains(level) || abs(level - before) > 0.021 {
+            return ["natural: abrupt change from \(before) to \(level)"]
+        }
+        if level != before && !changing {
+            if second - lastChange < 240 { return ["natural: weather changed too often"] }
+            lastChange = second
+        }
+        changing = level != before
+        heavy = heavy || level > 1.1
+        sparse = sparse || (0.01...0.1).contains(level)
+        if before > 0 && level == 0 {
+            if sky.maximum == 0 || sky.strength(age: 10) == 0 { return ["natural: lost flakes in flight"] }
+            clears += 1
+            clearedAt = second
+        }
+        if level == 0 && second - clearedAt > 38 && sky.maximum != 0 { return ["natural: sky never cleared"] }
+        if before == 0 && level > 0 {
+            if second - clearedAt < 240 || sky.strength(age: 10) != 0 { return ["natural: abrupt restart"] }
+            restarts += 1
+        }
+    }
+    guard heavy, sparse, clears >= 3, restarts >= 3 else { return ["natural: missing variation or clear spells"] }
+
+    // Drive a full clear spell against a synthetic ground, out of the cursor's reach.
+    let screen = ScreenInfo(frame: CGRect(x: -80000, y: 0, width: 800, height: 480), menuBar: 0, dockThickness: 0)
+    sp.resetScreens([screen])
+    sp.setSettle(windows: false, dock: false, ground: true)
+    sp.setLandingRate(40, screen: 0)
+    let now = CACurrentMediaTime() + 40
+    sp.frame(now: now)
+    sp.snowfall.setMode(.demo)
+    for _ in 0..<50 { sp.snowfall.advance(by: 1) }
+    guard sp.snowfall.maximum == 0, let pile = sp.piles[.ground(0)] else { return ["natural: missing clear spell or ground"] }
+    sp.clearAll()
+    sp.frame(now: now + 0.1, snapshot: ([], now))
+    if pile.mass != 0 { return ["natural: snow accumulated under a clear sky"] }
+    guard let still = sp.stillFrame else { return ["natural: clear sky still animating"] }
+    sp.frame(now: now + 0.2, snapshot: ([], now + 0.2))
+    if sp.stillFrame != still { return ["natural: unchanged clear sky redrew"] }
+
+    // Crossing a pile while asleep shouldn't draw a trench. The first real push
+    // after wake must still move snow and invalidate the clear-sky frame.
+    for i in pile.h.indices { pile.h[i] = 8 }
+    sp.resetInput()
+    sp.frame(now: now + 0.3, snapshot: ([], now), pointer: [-79900, 477])
+    let before = pile.h, weatherTime = sp.snowfall.time
+    sp.resetInput()
+    let wake = now + 3600
+    sp.frame(now: wake, snapshot: ([], wake), pointer: [-79700, 477])
+    if pile.h != before { return ["pause: plowed between the old and new pointer positions"] }
+    if sp.snowfall.time - weatherTime > Physics.maxFrameStep { return ["pause: skipped ahead in the weather on wake"] }
+    let resumed = sp.stillFrame
+    sp.frame(now: wake + 0.02, snapshot: ([], wake), pointer: [-79696, 477])
+    if pile.h == before || sp.stillFrame == resumed { return ["pause: first push didn't disturb the clear sky"] }
+    sp.clearAll()
+    sp.frame(now: wake + 0.1, snapshot: ([], wake))
+    guard let cleared = sp.stillFrame, cleared != still else { return ["natural: clear kept a stale pile frame"] }
+    sp.burst(x: -79600, y: 300, mass: 50)
+    if sp.stillFrame != nil { return ["natural: hidden snow burst"] }
+    sp.clearAll()
+    sp.frame(now: wake + 0.2, snapshot: ([], wake))
+    sp.blizzard = 1
+    sp.frame(now: wake + 0.3, snapshot: ([], wake))
+    if pile.mass == 0 || sp.stillFrame != nil { return ["natural: clear spell suppressed the blizzard"] }
+    sp.blizzard = 0
+    sp.snowfall.setMode(.steady)
+    sp.snowfall.advance(by: 1)
+    if sp.snowfall.strength >= 1 || sp.snowfall.strength(age: 5) != 0 { return ["natural: disabling filled the screen instantly"] }
+    for _ in 0..<25 { sp.snowfall.advance(by: 1) }
+    if sp.snowfall.varying || sp.snowfall.maximum != 1 { return ["natural: didn't return to steady snowfall"] }
+    return []
+}
+
+/// Start with a pre-preset setup and round-trip through a disposable preferences domain.
+@MainActor private func checkWeather(_ sp: Snowpack) -> [String] {
+    let suite = "Snowdrift.weather-test.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { return ["weather: no test preferences"] }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.setPersistentDomain(["snowfall": 0, "wind": 2, "snowColor": 3, "flakeSize": 2, "pileDepth": 0,
+                                  "onWindows": false, "wobble": false, "santaVisits": false], forName: suite)
+    var weather = Weather(defaults: defaults)
+    let original = Weather.Conditions(snowfall: .light, wind: .windy, snowColor: 3, flakeSize: 2, pileDepth: 0)
+    guard weather.preset == .custom, weather.current == original else { return ["weather: old preferences lost"] }
+    for preset in [Weather.Preset.evening, .storm, .gentle, .custom] {
+        weather.preset = preset
+        weather.save(to: defaults)
+        let restored = Weather(defaults: defaults)
+        guard restored == weather else { return ["weather: \(preset.title) or Custom changed on reload"] }
+        weather = restored
+    }
+    guard weather.current == original, defaults.object(forKey: "onWindows") as? Bool == false,
+          defaults.object(forKey: "wobble") as? Bool == false, defaults.object(forKey: "santaVisits") as? Bool == false else {
+        return ["weather: preset overwrote manual settings"]
+    }
+    weather.preset = .storm
+    weather.current.wind = .windy
+    guard weather.preset == .storm else { return ["weather: unchanged control deselected preset"] }
+    weather.current.wind = .calm
+    weather.save(to: defaults)
+    let edited = Weather(defaults: defaults)
+    guard edited.preset == .custom, edited.current.snowfall == .heavy, edited.current.wind == .calm,
+          edited.current.flakeScale == 1.5, edited.current.depthScale == 1.6, edited.current.snowColor == 0 else {
+        return ["weather: adjusting the wind lost the other Snowstorm settings"]
+    }
+    defaults.setPersistentDomain(["weatherPreset": "unknown", "snowColor": -1, "flakeSize": 20, "pileDepth": 3], forName: suite)
+    let fallback = Weather(defaults: defaults)
+    guard fallback.preset == .custom, fallback.current == Weather.Conditions(snowfall: .medium, wind: .breeze, snowColor: 0, flakeSize: 1, pileDepth: 1) else {
+        return ["weather: invalid preferences didn't fall back to default snow"]
+    }
+
+    // A pile full under Gentle Snowfall should start growing again without a window moving
+    // or the user clearing the pile. Keep the synthetic ground away from the real cursor.
+    let time = CACurrentMediaTime() + 20
+    let screen = ScreenInfo(frame: CGRect(x: -80000, y: 0, width: 800, height: 480), menuBar: 0, dockThickness: 0)
+    sp.clearAll()
+    sp.resetScreens([screen])
+    sp.setSettle(windows: false, dock: false, ground: true)
+    sp.setLandingRate(40, screen: 0)
+    weather.preset = .gentle
+    sp.depthScale = weather.current.depthScale
+    sp.frame(now: time)
+    guard let pile = sp.piles[.ground(0)] else { return ["weather: missing ground pile"] }
+    for i in pile.h.indices { pile.h[i] = 8 }
+    let full = pile.mass
+    sp.frame(now: time + 0.1)
+    if pile.mass != full { return ["weather: thin pile kept growing past its limit"] }
+    weather.preset = .storm
+    sp.depthScale = weather.current.depthScale
+    sp.frame(now: time + 0.2)
+    sp.frame(now: time + 0.3)
+    if sp.piles[.ground(0)] !== pile || pile.mass <= full { return ["weather: deeper pile didn't resume growing"] }
+    return []
+}
+
+/// Exercise the rendered face in both directions, including a left-facing snowman on a
+/// secondary screen. No cursor warp or real mouse movement is needed.
+@MainActor private func checkSnowmen(_ sp: Snowpack) -> [String] {
+    var fail: [String] = []
+    for hz in [20, 30, 60, 120] {
+        let dt = 1 / Float(hz)
+        let look = Visit.SnowLook(body: 0.8, head: 0.9, turn: hz == 60 ? 0.7 : -0.7, tilt: 0, eyeY: -1, spacing: 1,
+                                  eyes: .eyesRound, nose: .carrot, scarf: .scarf, hat: .hatTop, buttons: false,
+                                  back: .init(art: .twigFork, length: 1, angle: 0), front: .init(art: .twigBud, length: 1, angle: -0.4))
+        var f = Visit.Snowman(id: 1, state: .standing(.ground(0), dx: 400), p: [-400, 480], born: 0, nextWave: 20, look: look)
+        f.blinkAge = 5
+        let head = f.p - SIMD2(0, look.headUp)
+        func sprites() -> [Visit.Sprite] {
+            var items: [Visit.Item] = []
+            look.draw(at: f.p, pose: .rest, face: f.face, squash: 1, resting: f.id, into: &items)
+            return items.compactMap { if case .sprite(let s) = $0 { return s }; return nil }
+        }
+        let resting = sprites()
+        for sign: Float in [-1, 1] {
+            let start = sign < 0 ? 1.0 : 2.5
+            for tick in 0..<(hz * 3 / 2) {
+                f.react(now: start + Double(tick) / Double(hz), dt: dt, pointer: head + SIMD2(70 * sign, -35),
+                        moving: tick == 0, reduceMotion: false)
+            }
+            let turned = sprites()
+            guard let eyes = turned.first(where: { $0.art == Visit.Art.eyesRound.rawValue }),
+                  let nose = turned.first(where: { $0.art == Visit.Art.carrot.rawValue }),
+                  (eyes.x - head.x) * sign > 2, eyes.y < head.y, nose.w * sign > 0,
+                  turned.first == resting.first, turned.allSatisfy({ $0.gift == f.id }) else {
+                fail.append("snowman: wrong gaze or body at \(hz) Hz facing \(sign)"); continue
+            }
+        }
+        if f.waveAt != 1 || f.pose(at: 1.3) == .rest || f.pose(at: 2.3) != .rest {
+            fail.append("snowman: greeting restarted or never finished at \(hz) Hz")
+        }
+        for tick in 0..<(2 * hz) {
+            let time = 4 + Double(tick) / Double(hz)
+            f.react(now: time, dt: dt, pointer: head + SIMD2(400, 0), moving: false, reduceMotion: false)
+            if tick == hz + hz / 10, f.face.open > 0.25 { fail.append("snowman: missed blink at \(hz) Hz") }
+        }
+        if sprites() != resting || f.nearby { fail.append("snowman: didn't settle back to its original sprites at \(hz) Hz") }
+        f.react(now: 6, dt: dt, pointer: head + SIMD2(80, 0), moving: true, reduceMotion: false)
+        if f.waveAt != 6 { fail.append("snowman: didn't greet a returning pointer") }
+        f.react(now: 6.1, dt: dt, pointer: head, moving: true, reduceMotion: true)
+        if sprites() != resting || f.pose(at: 6.1) != .rest { fail.append("snowman: Reduce Motion didn't stop reactions") }
+    }
+    let screen = ScreenInfo(frame: CGRect(x: -800, y: 0, width: 800, height: 480), menuBar: 24, dockThickness: 0)
+    sp.resetScreens([screen])
+    sp.setSettle(windows: false, dock: false, ground: false)
+    let demo = Visit()
+    demo.demoSnowman(in: sp, now: 1)
+    demo.frame(now: 1.1, snowpack: sp, wind: 0, pointer: nil)
+    if demo.resting.count != 1 || demo.resting.first?.clicks != false || !demo.gifts.isEmpty {
+        fail.append("snowman: demo should be click-through and gift-free")
+    }
+    demo.frame(now: 2 + Visit.snowmanLife, snowpack: sp, wind: 0, pointer: nil)
+    demo.frame(now: 5 + Visit.snowmanLife, snowpack: sp, wind: 0, pointer: nil)
+    if demo.needsFrame(at: 5 + Visit.snowmanLife) { fail.append("snowman: didn't sleep after melting") }
+
+    // Run a real push through the visit loop. The opening click and the first sample after a
+    // pause must be harmless; the next push should carry the current gaze and wave into the fall.
+    let visit = Visit()
+    visit.demoSnowman(in: sp, now: 1)
+    guard let f = visit.snowmen.first else { return fail + ["snowman: missing demo"] }
+    let head = f.p - SIMD2(0, f.look.headUp), outside = head + SIMD2(300, 0)
+    func step(_ t: Double, _ pointer: SIMD2<Float>) {
+        visit.frame(now: t, snowpack: sp, wind: 0, pointer: pointer)
+    }
+    step(1.1, outside)
+    step(1.12, head)
+    step(2.5, outside)
+    visit.resetPointerTracking()
+    step(3.1, head)
+    for i in 1...29 { step(3.1 + Double(i) / 100, head + SIMD2(70, -30)) }
+    guard visit.snowmen.count == 1 else { return fail + ["snowman: toppled on opening or resume"] }
+    var items: [Visit.Item] = []
+    func sprite(_ art: Visit.Art, front: Bool = false) -> Visit.Sprite? {
+        for case .sprite(let s) in items where s.art == art.rawValue && (!front || s.w * f.look.side > 0) { return s }
+        return nil
+    }
+    visit.items(into: &items)
+    let nose = sprite(f.look.nose), arm = sprite(f.look.front.art, front: true)
+    let clumps = sp.clumps.count
+    step(3.4, head)
+    visit.items(into: &items)
+    guard visit.resting.isEmpty, sprite(.looseBottom) != nil, let middle = sprite(.looseMid), sprite(.snowHead) != nil,
+          let nose, sprite(f.look.nose)?.w == nose.w, let arm, let twig = sprite(f.look.front.art, front: true),
+          abs(twig.angle - middle.angle - arm.angle) < 0.02 else {
+        return fail + ["snowman: lost a piece, gaze or raised twig on push"]
+    }
+    for i in 1...120 { step(3.4 + Double(i) / 60, outside) }
+    if visit.isActive || sp.clumps.count <= clumps { fail.append("snowman: pieces didn't shatter into snow") }
     return fail
 }
 
@@ -302,13 +583,14 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
     }
     if Visit.Surprise.allCases.reduce(0, { $0 + $1.chance }) != 100 { fail.append("gifts: odds do not add up to 100%") }
     let automatic = Visit()
-    if automatic.needsFrame(at: 1) { automatic.frame(now: 1, snowpack: sp, wind: 0) }
+    if automatic.needsFrame(at: 1) { automatic.frame(now: 1, snowpack: sp, wind: 0, pointer: nil) }
     let due = 1 + Visit.firstVisit.upperBound * 60
     if automatic.needsFrame(at: 2) || !automatic.needsFrame(at: due) {
         fail.append("visits: the first flight didn't sleep until its scheduled time")
     }
     automatic.enabled = false
     if automatic.needsFrame(at: due) { fail.append("visits: automatic visit woke while disabled") }
+
     for surprise in Visit.Surprise.allCases {
         let visit = Visit()
         visit.enabled = false
@@ -320,22 +602,63 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
         var t = 0.0
         while t < 20 && visit.clickable.isEmpty {
             t += 1.0 / 30
-            if visit.needsFrame(at: t) { visit.frame(now: t, snowpack: sp, wind: 24) }
+            if visit.needsFrame(at: t) { visit.frame(now: t, snowpack: sp, wind: 24, pointer: nil) }
+            // Cross the low battery threshold mid-delivery. At 20 fps on a 75 Hz screen
+            // some frames last four refreshes. The parachute must still fall at full speed.
+            if surprise == .snowman, let gift = visit.gifts.first, gift.born == t {
+                var pacer = FramePacer(requested: 60, display: 75, power: .lowBattery)
+                for tick in 0...pacer.driver {
+                    let time = t + Double(tick) / Double(pacer.driver)
+                    if pacer.shouldDraw(at: time), tick > 0 { visit.frame(now: time, snowpack: sp, wind: 24, pointer: nil) }
+                }
+                t += 1
+                if let y = visit.gifts.first?.anchor.y, abs(y - gift.anchor.y - Visit.floatSpeed) > 0.01 {
+                    fail.append("power: parachute moved \(y - gift.anchor.y) pt in one second at 20 fps")
+                }
+            }
         }
         guard let gift = visit.clickable.first else { fail.append("gifts: \(surprise) never landed"); continue }
         visit.open(gift.id)
         visit.open(gift.id)
+        // A display appears just below the gift between the click and the next frame. Listing
+        // it first catches both x-only selection and assigning the seam to the lower display.
+        let stacked = surprise == .snowball || surprise == .wish
+        if stacked {
+            var lower = screen
+            lower.frame.origin.y = screen.frame.maxY
+            sp.resetScreens([lower, screen])
+        }
+        defer { if stacked { sp.resetScreens([screen]) } }
         let start = t + 0.05
         var items: [Visit.Item] = []
         func sample(_ age: Double) {
             guard visit.needsFrame(at: start + age) else { fail.append("visits: slept during \(surprise)"); return }
-            visit.frame(now: start + age, snowpack: sp, wind: 24)
+            visit.frame(now: start + age, snowpack: sp, wind: 24, pointer: [400, 240])
             visit.items(into: &items)
         }
         sample(0)
         if opened != [surprise] || !visit.clickable.isEmpty { fail.append("gifts: \(surprise) didn't open exactly once") }
         switch surprise {
         case .snowman, .snowball:
+            if surprise == .snowball {
+                func sprites(_ art: Visit.Art) -> [Visit.Sprite] {
+                    items.compactMap { if case .sprite(let s) = $0, s.art == art.rawValue { return s }; return nil }
+                }
+                let beats = Visit.throwBeats
+                sample(beats.release - 0.01)
+                let held = sprites(.snowball)
+                sample(beats.release)
+                let flying = sprites(.snowball)
+                if held.count != 1 || flying.count != 1 || abs(held[0].x - flying[0].x) > 0.01 || abs(held[0].y - flying[0].y) > 0.01 {
+                    fail.append("snowball: ball jumped or disappeared at release")
+                }
+                sample(beats.stay - 0.01)
+                let arms: [Visit.Art] = [.twigFork, .twigCrook, .twigSprig, .twigBud, .twigSweep]
+                let before = arms.flatMap(sprites)
+                sample(beats.stay + 0.01)
+                let after = arms.flatMap(sprites).map { s in var s = s; s.gift = 0; return s }
+                if before.count != 2 || before != after { fail.append("snowball: twigs jumped on becoming a standing snowman") }
+            }
             sample(3)
             sample(3.1)
             if visit.resting.count != 1 || visit.snowmen.first?.p.y != 480 { fail.append("gifts: \(surprise) lost its footing") }
@@ -346,12 +669,14 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
             if visit.blizzard != 0 { fail.append("gifts: blizzard didn't end") }
         case .wish:
             sample(5)
-            if !items.contains(where: { if case .caption = $0 { return true }; return false }) { fail.append("gifts: no wish caption") }
+            if !items.contains(where: { if case .caption(_, _, let y, _, _) = $0 { return y < 480 }; return false }) {
+                fail.append("gifts: missing wish caption on the gift's display")
+            }
         case .cane:
             for age in [0, 0.15, 1, Visit.caneTime - 0.25, Visit.caneTime + 1] {
                 if age > 0 { sample(age) }
                 let hides = items.contains { if case .sprite(let s) = $0 { return s.replacesPointer }; return false }
-                if hides != (age == 1 && visit.caneHotspot != .zero) { fail.append("cane: wrong cursor at \(age) s") }
+                if hides != (age == 1) { fail.append("cane: wrong cursor at \(age) s") }
             }
         }
     }
@@ -361,7 +686,7 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
 /// Simulate display callbacks, including a fractional refresh clock, without requiring the panels.
 private func checkFramePacing() -> [String] {
     var fail: [String] = []
-    for (hz, requested, expected) in [(30, 60, 30), (60, 120, 60), (60, 24, 24), (75, 60, 60), (75, 30, 30),
+    for (hz, requested, expected) in [(30, 60, 30), (60, 120, 60), (60, 24, 24), (75, 60, 60), (75, 30, 30), (75, 20, 20),
                                        (90, 60, 60), (120, 60, 60), (144, 60, 60), (165, 120, 120), (240, 120, 120)] {
         var pacer = FramePacer(requested: requested, display: hz)
         let driver = pacer.driver
@@ -388,11 +713,29 @@ private func checkFramePacing() -> [String] {
     }
     if abs(draws - 1200) > 1 { fail.append("fps: variable refresh drifted to \(draws) frames in 20 s") }
     if !variable.shouldDraw(at: 3600) || variable.shouldDraw(at: 3600.001) { fail.append("fps: burst after sleep") }
-    if FramePacer(requested: 60, display: 120, boosted: true).target != 120 ||
-        FramePacer(requested: 60, display: 120, lowPower: true, boosted: true).target != 30 ||
-        FramePacer(requested: 24, display: 75, lowPower: true).target != 24 ||
-        FramePacer(requested: 60, display: 0).target != 60 {
-        fail.append("fps: power, system motion or unknown refresh rate handled incorrectly")
+    if FramePacer(requested: 60, display: 0).target != 60 { fail.append("fps: unknown refresh rate handled incorrectly") }
+
+    // Unplug, cross the threshold and reconnect. A Space switch must never lift either
+    // power cap. Disabling the app's saver still respects the user's macOS setting.
+    func check(_ source: PowerState.Source, saver: Bool = true, lowPower: Bool = false,
+               desktop: Int, preview: Int, boosted: Int) {
+        let mode = PowerState(source: source, lowPowerMode: lowPower, saverEnabled: saver).mode
+        let normal = FramePacer(requested: 60, display: 120, power: mode)
+        let switching = FramePacer(requested: 60, display: 120, power: mode, boosted: true)
+        if normal.target != desktop || switching.target != boosted || mode.previewFPS != preview ||
+            FramePacer(requested: 12, display: 75, power: mode).target != 12 ||
+            FramePacer(requested: 60, display: 15, power: mode).target != 15 {
+            fail.append("power: wrong pacing for \(source), saver \(saver), Low Power Mode \(lowPower)")
+        }
     }
+    check(.external, desktop: 60, preview: 30, boosted: 120)
+    check(.battery(percent: nil), desktop: 30, preview: 15, boosted: 30)
+    check(.battery(percent: 21), desktop: 30, preview: 15, boosted: 30)
+    check(.battery(percent: 20), desktop: 20, preview: 0, boosted: 20)
+    check(.battery(percent: 5), lowPower: true, desktop: 20, preview: 0, boosted: 20)
+    check(.battery(percent: 10), saver: false, desktop: 60, preview: 30, boosted: 120)
+    check(.battery(percent: 10), saver: false, lowPower: true, desktop: 30, preview: 15, boosted: 30)
+    check(.external, lowPower: true, desktop: 30, preview: 15, boosted: 30)
+    check(.unknown, desktop: 60, preview: 30, boosted: 120)
     return fail
 }

@@ -20,6 +20,8 @@ final class Snowpack {
 
     private(set) var screens: [ScreenInfo]
     private(set) var surfaces: [Surface] = []
+    private(set) var occluders: [Occluder] = []    // front to back, including windows without ledges
+    private var occluderScratch: [Occluder] = []
     // Reused by buildSurfaces. Swapping the arrays keeps the previous frame alive for the
     // geometry comparison without making the new frame copy-on-write.
     private var surfaceScratch: [Surface] = []
@@ -36,7 +38,7 @@ final class Snowpack {
     private var owner: [[Int32]] = []         // per screen, index into `mapSurfaces` per landing-map entry
     private var mapSurfaces: [Surface] = []   // surfaces as they were when the maps were built
 
-    private var lastFrame: CFTimeInterval = 0
+    private var lastFrame: CFTimeInterval?
     private var simTime: Double = 0
     private var lastSurfaces: [SurfaceKey: Surface] = [:]
     /// Snow of windows that left the screen but still exist (on another Space, minimized, app hidden):
@@ -49,17 +51,28 @@ final class Snowpack {
     /// Until then a window is being moved by the system (the renderers draw at the display's top rate).
     private(set) var systemMotionUntil: CFTimeInterval = 0
     private var mapsDirty = true
+    private var pileRevision: UInt64 = 0
     private var surfacesDirty = true
     private var lastSurfaceSampled: CFTimeInterval = -1
     private var lastMouse: SIMD2<Float>?
     private(set) var mouseDown = false     // one sample for window drags and candy cane taps
 
-    /// The blizzard surprise makes the piles grow faster (1 = normal).
-    var growthBoost: Float = 1
+    var snowfall = NaturalSnowfall()
+    var blizzard: Float = 0
+
+    /// During a clear spell each display can keep its last frame until the piles or
+    /// their masks change. Sliding and wobbling affect drawing between map updates.
+    var stillFrame: UInt64? {
+        guard snowfall.maximum == 0, blizzard <= 0.01, clumps.isEmpty, !mapsDirty,
+              !piles.values.contains(where: { $0.sliding || $0.lean != 0 || $0.squash != 0 }) else { return nil }
+        return pileRevision
+    }
 
     /// The app's settings: where snow settles, how deep it piles, whether window snow wobbles.
     private(set) var settle = (windows: true, dock: true, ground: true)
-    var depthScale: Float = 1 { didSet { surfacesDirty = true } }
+    // Accumulation checks the depth limit on the landing map's copy of each surface. A full
+    // pile won't dirty that map on its own, even when switching to a deeper weather preset.
+    var depthScale: Float = 1 { didSet { surfacesDirty = true; mapsDirty = true } }
     var wobble = true
 
     /// Snow stops settling somewhere: what lies there falls off as lumps; turned back on, it collects anew.
@@ -116,13 +129,15 @@ final class Snowpack {
     /// Displays were added, removed or rearranged. Window snow is kept (global coordinates);
     /// ground and Dock snow start over, since their screens changed.
     func resetScreens(_ new: [ScreenInfo]) {
+        resetInput()
         let rates = screens.map(\.landingRate)
         screens = new
+        snowfall.setDisplayHeight(new.map { $0.frame.height }.max() ?? 0)
         for i in screens.indices where i < rates.count { screens[i].landingRate = rates[i] }
         maps = screens.map { _ in Array(repeating: 0, count: 2 * Physics.mapSize) }
         owner = screens.map { _ in Array(repeating: -1, count: Physics.mapSize) }
         for key in piles.keys { if case .window = key { continue }; piles[key] = nil; lastSurfaces[key] = nil }
-        surfaces = []; mapSurfaces = []; surfacesDirty = true; lastSurfaceSampled = -1
+        surfaces = []; occluders = []; mapSurfaces = []; surfacesDirty = true; lastSurfaceSampled = -1
         dockRect = dock.platter(on: screens)
         mapsDirty = true
     }
@@ -137,19 +152,31 @@ final class Snowpack {
 
     // MARK: Frame
 
+    /// A pause or a new display layout breaks the pointer path. Rebase time too:
+    /// the first frame back mustn't move flakes by a second or replay missed deposits.
+    func resetInput() {
+        lastFrame = nil
+        lastMouse = nil
+        mouseDown = false
+        lastMouseDown = 0
+        pileRevision &+= 1     // redraw once after showing the overlay again
+    }
+
     /// Advance to `now`. Every screen's renderer calls this; only the first call per frame works.
-    func frame(now: CFTimeInterval) {
-        let dt = now - lastFrame
+    func frame(now: CFTimeInterval, snapshot: (windows: [TrackedWindow], time: CFTimeInterval)? = nil,
+               pointer: SIMD2<Float>? = nil) {
+        let dt = lastFrame.map { now - $0 } ?? 1.0 / 60
         guard dt > 0.004, !screens.isEmpty else { return }
         lastFrame = now
-        let fdt = Float(min(dt, 0.05))
+        snowfall.advance(by: dt)
+        let fdt = Float(min(dt, Physics.maxFrameStep))
 
         // Windows are dragged with the mouse: poll them fast from the moment a button goes down.
         let wasDown = mouseDown
         mouseDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
-        if mouseDown && !wasDown { tracker.mouseWentDown() }
+        if mouseDown && !wasDown { tracker.orderMayHaveChanged() }
 
-        let (windows, sampled) = tracker.snapshot()
+        let (windows, sampled) = snapshot ?? tracker.snapshot()
         let movingWindow = windows.contains { abs($0.velocity.dx) + abs($0.velocity.dy) > 1 }
         if surfacesDirty || sampled != lastSurfaceSampled || movingWindow {
             buildSurfaces(windows: windows, sampled: sampled, now: now)
@@ -160,7 +187,7 @@ final class Snowpack {
         pruneParked(now)
         if mouseDown { lastMouseDown = now }
         moveWindowSnow(fdt, now: now)
-        plow(fdt)
+        plow(to: pointer ?? mouseLocation(), dt: fdt)
         simTime += min(dt, 0.25)
         while simTime >= Physics.tick {
             simTime -= Physics.tick
@@ -178,11 +205,13 @@ final class Snowpack {
     // MARK: Surfaces
 
     private func buildSurfaces(windows: [TrackedWindow], sampled: CFTimeInterval, now: CFTimeInterval) {
-        let ahead = min(now - sampled, 0.1) + lead
+        let ahead = min(max(now - sampled, 0), 0.1) + lead
         swap(&surfaces, &surfaceScratch)
         surfaces.removeAll(keepingCapacity: true)
         surfaces.reserveCapacity(windows.count + screens.count + 1)
-        let n = Float(max(windows.count, 1))
+        swap(&occluders, &occluderScratch)
+        occluders.removeAll(keepingCapacity: true)
+        let depthStep = 0.7 / Float(max(windows.count, 1))
         // An app in full screen has a window spanning the screen's width from the menu bar line (or
         // the very top) down to the bottom edge, i.e. over the Dock's area. With the Dock showing, no
         // normal window can be sized like that (maximized ones stop above the Dock). Measured on a
@@ -191,7 +220,7 @@ final class Snowpack {
         fullScreen = Set(screens.indices.filter { i in
             let s = screens[i]
             return windows.contains { w in
-                w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 &&
+                w.canSettle && w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 &&
                 w.frame.maxY >= s.frame.maxY - 1 && w.frame.minY <= s.frame.minY + s.menuBar + 1
             }
         })
@@ -199,32 +228,73 @@ final class Snowpack {
             let covering = windows.filter { w in screens.contains { s in w.frame.minX <= s.frame.minX + 1 && w.frame.maxX >= s.frame.maxX - 1 && w.frame.maxY >= s.frame.maxY - 1 } }
             log("full screen on screens \(fullScreen.sorted()) (screens \(screens.map(\.frame)), covering windows \(covering.map { "\($0.id): \($0.frame)" }))")
         }
-        for (i, w) in windows.enumerated() where settle.windows {
-            let f = w.frame.offsetBy(dx: w.velocity.dx * ahead, dy: w.velocity.dy * ahead)
-            // Skip tops hidden under the menu bar (maximized / full-screen windows).
-            guard let s = screens.first(where: { $0.frame.contains(CGPoint(x: f.midX, y: max(f.minY, $0.frame.minY))) }),
-                  f.minY > s.frame.minY + s.menuBar + 1 else {
-                if piles[.window(w.id)] != nil { log("window \(w.id) skipped as a surface: frame \(f) (no screen / top under menu bar)") }
-                continue
-            }
-            // The corner: measured for this window (Precise Corners) or the standard one. Snow sits only
-            // from the flat top along the first two-thirds of the corner's curve; the window hides the rest.
-            let profile = cornerProfiles[w.id] ?? Self.standardCorner
-            let cut = Self.along(profile, share: Physics.cornerSnowShare)
-            guard f.width > CGFloat(2 * cut) + 8 else { continue }
-            surfaces.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
-                                depth: 0.2 + 0.7 * Float(i) / n, dropsAtEdges: true, maxHeight: Physics.windowMax * depthScale,
-                                profile: profile, cornerOffset: cut, body: f, bodyRadius: profile.first ?? 0,
-                                vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
-        }
         if settle.dock, let d = dockRect, let ds = screens.firstIndex(where: { $0.dockThickness > 0 }), !fullScreen.contains(ds) {
+            occluders.append(Occluder(frame: d, depth: 0.1))
             surfaces.append(Surface(key: .dock, x: d.minX, y: d.minY, width: d.width, height: d.height, depth: 0.1,
                                 dropsAtEdges: true, maxHeight: Physics.dockMax * depthScale, radius: dock.cornerRadius(on: screens)))
         }
+        for (i, w) in windows.enumerated() {
+            let depth = 0.2 + depthStep * Float(i)
+            let f = w.frame.offsetBy(dx: w.velocity.dx * ahead, dy: w.velocity.dy * ahead)
+            // A tiled, maximized or partly off-screen window still covers the windows behind
+            // it. Only its *ledge* depends on the menu bar, the midpoint and the setting.
+            let ledge = settle.windows && w.canSettle && screens.contains { s in
+                f.minY > s.frame.minY + s.menuBar + 1 && s.frame.contains(CGPoint(x: f.midX, y: f.minY))
+            }
+            let measured = cornerProfiles[w.id]
+            let profile = measured ?? Self.standardCorner
+            let radius = ledge ? min(profile.first ?? 0, Float(min(f.width, f.height) / 2)) : 0
+            occluders.append(Occluder(frame: f, depth: depth, radius: radius))
+            if f != w.frame {
+                // Prediction can uncover a trailing strip before the real window moves.
+                // Mask the sampled position too, *behind* this window's own moving snow.
+                occluders.append(Occluder(frame: w.frame, depth: depth + depthStep * 0.5, radius: radius))
+            }
+            guard ledge else { continue }
+            // The corner: measured for this window (Precise Corners) or the standard one. Snow sits only
+            // from the flat top along the first two-thirds of the corner's curve; the window hides the rest.
+            let cut = measured == nil ? Self.standardCut : Self.along(profile, share: Physics.cornerSnowShare)
+            guard f.width > CGFloat(2 * cut) + 8 else { continue }
+            surfaces.append(Surface(key: .window(w.id), x: f.minX + CGFloat(cut), y: f.minY, width: f.width - CGFloat(2 * cut), height: f.height,
+                                depth: depth, dropsAtEdges: true, maxHeight: Physics.windowMax * depthScale,
+                                profile: profile, cornerOffset: cut, visibleTop: visibleTop(of: f, depth: depth),
+                                vx: Float(w.velocity.dx), vy: Float(w.velocity.dy)))
+        }
         for i in screens.indices where settle.ground { surfaces.append(screenBottom(i)) }
-        if surfaces.count != surfaceScratch.count || zip(surfaces, surfaceScratch).contains(where: { $0.key != $1.key || $0.x != $1.x || $0.y != $1.y || $0.width != $1.width }) {
+        if occluders != occluderScratch || surfaces.count != surfaceScratch.count || zip(surfaces, surfaceScratch).contains(where: {
+            $0.key != $1.key || $0.x != $1.x || $0.y != $1.y || $0.width != $1.width || $0.depth != $1.depth
+        }) {
             mapsDirty = true
         }
+    }
+
+    /// Depth alone can't hide the part of a deep pile protruding above an almost level
+    /// foreground window. Subtract the covered runs of its ledge without touching the pile.
+    private func visibleTop(of frame: CGRect, depth: Float) -> [Range<CGFloat>]? {
+        var runs: [Range<CGFloat>] = []
+        let width = frame.minX..<frame.maxX
+        for body in occluders {
+            if body.depth >= depth { break }
+            guard let cut = body.span(at: frame.minY), cut.overlaps(width) else { continue }
+            if runs.isEmpty { runs.append(width) }
+            for i in runs.indices.reversed() {
+                let run = runs[i]
+                guard cut.overlaps(run) else { continue }
+                runs.remove(at: i)
+                if cut.upperBound < run.upperBound { runs.insert(cut.upperBound..<run.upperBound, at: i) }
+                if cut.lowerBound > run.lowerBound { runs.insert(run.lowerBound..<cut.lowerBound, at: i) }
+            }
+            if runs.isEmpty { return [] }
+        }
+        return runs.isEmpty ? nil : runs
+    }
+
+    func covered(_ point: CGPoint, nearerThan depth: Float) -> Bool {
+        for body in occluders {
+            if body.depth >= depth { break }
+            if body.contains(point) { return true }
+        }
+        return false
     }
 
     private func syncPiles() {
@@ -288,6 +358,7 @@ final class Snowpack {
             return r * (table[k] + (table[k + 1] - table[k]) * (t - Float(k)))
         }.filter { $0 > 0 }
     }()
+    private static let standardCut = along(standardCorner, share: Physics.cornerSnowShare)
 
     /// The point `share` of the way along the corner's curve (by length) from the flat top, as its distance
     /// from the window's side (pt). The curve runs from (d = count, drop 0) down to (0, count) on the side.
@@ -372,23 +443,24 @@ final class Snowpack {
 
     // MARK: Mouse plow
 
+    private func mouseLocation() -> SIMD2<Float> {
+        let loc = NSEvent.mouseLocation     // Cocoa: bottom-left origin of the primary screen
+        return [Float(loc.x), Float(screens[0].frame.height - loc.y)]
+    }
+
     /// Costs one mouse read per frame; nothing else unless the cursor's circle moved through snow.
-    private func plow(_ dt: Float) {
-        let loc = NSEvent.mouseLocation                       // Cocoa: bottom-left origin of the primary screen
-        let m = SIMD2(Float(loc.x), Float(screens[0].frame.height - loc.y))
+    private func plow(to m: SIMD2<Float>, dt: Float) {
         defer { lastMouse = m }
         guard let prev = lastMouse, abs(m.x - prev.x) > 0.01 else { return }
         let r = Physics.plowRadius
 
-        // Front to back: the Dock, then windows, then the ground. Keep this as two passes instead of
-        // making filtered arrays on every frame. A window or the Dock under the cursor hides snow behind it.
-        for pass in 0..<2 {
-            for s in surfaces {
-                if (s.key == .dock) != (pass == 0) { continue }
-                let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
-                let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the pointer over a window hides what's behind
-                if s.height > 0 && b.contains(CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))) { return }
-                guard m.x + r >= sx, m.x - r < sx + w, let p = piles[s.key] else { continue }
+        // Both lists run front to back. Stop at the nearest body, even without a pile.
+        let point = CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))
+        let stop = occluders.first { $0.contains(point) }?.depth ?? .infinity
+        for s in surfaces {
+            if s.depth >= stop { return }
+            let sx = Float(s.x), w = Float(s.width), sy = Float(s.y)
+            if m.x + r >= sx, m.x - r < sx + w, s.visible(at: m.x), let p = piles[s.key] {
                 guard m.y - r <= sy - p.lift else { continue }            // the circle reaches above the base
                 let before = debugLog ? p.h : []
                 guard let result = p.plow(on: s, fromX: prev.x, fromY: prev.y, toX: m.x, toY: m.y) else { continue }
@@ -430,15 +502,23 @@ final class Snowpack {
 
     private func accumulate(_ dt: Float) {
         for (si, s) in screens.enumerated() where s.landingRate > 0 {
+            let rate = snowfall.maximum + 49 * blizzard
+            guard rate > 0 else { continue }
             // Volume per landing chosen so exposed snow rises 10 pt in `fillTime` seconds.
             let volume = (10 / Physics.fillTime) * Float(s.frame.width) / s.landingRate
-            let expected = s.landingRate * dt * rateScale * growthBoost
+            let expected = s.landingRate * dt * rateScale * rate
             var count = Int(expected)
             if Float.random(in: 0..<1) < expected - Float(count) { count += 1 }
             for _ in 0..<count {
                 let j = Int.random(in: 0..<Physics.mapSize)
                 let k = Int(owner[si][j])
                 guard k >= 0, k < mapSurfaces.count, let pile = piles[mapSurfaces[k].key] else { continue }
+                // Near the top of a screen, a window sees a change before the ground does.
+                // Thin the candidate landings by the weather when they left the sky.
+                if snowfall.varying {
+                    let age = Double(maps[si][j]) / 45  // typical settling flake, pt/s
+                    if Float.random(in: 0..<rate) >= snowfall.strength(age: age) + 49 * blizzard { continue }
+                }
                 // Full = average height reached (not every column at the cap, which looks flat).
                 guard pile.mean < Physics.fullAt * mapSurfaces[k].maxHeight else { continue }
                 let x = Float(s.frame.minX) + (Float(j) + Float.random(in: 0..<1)) * Float(s.frame.width) / Float(Physics.mapSize)
@@ -481,10 +561,25 @@ final class Snowpack {
                             reach: Float.random(in: Physics.lumpReachCm) * pointsPerCm))
     }
 
+    /// Use the first screen below the start of a fall, even if this step has
+    /// already crossed its bottom. A thrown lump can also be above every screen.
+    private func landingScreen(x: Float, fromY y: Float) -> Int? {
+        var nearest: Int?
+        for (i, screen) in screens.enumerated() {
+            let f = screen.frame
+            guard x >= Float(f.minX), x < Float(f.maxX), y < Float(f.maxY) else { continue }
+            if y >= Float(f.minY) { return i }
+            if let nearest, screens[nearest].frame.minY <= f.minY { continue }
+            nearest = i
+        }
+        return nearest
+    }
+
     private func stepClumps(_ dt: Float) {
         var i = 0
         while i < clumps.count {
             var c = clumps[i]
+            let previousY = c.y
             c.vy = min(c.vy + Physics.gravity * c.gk * dt, Physics.maxFall)
             c.vx *= 1 - min(1, 1.5 * dt)                            // air drag
             c.x += c.vx * dt
@@ -494,7 +589,7 @@ final class Snowpack {
             var done = true
             if c.fallen >= c.reach {
                 // faded out before reaching anything
-            } else if let si = screens.firstIndex(where: { Float($0.frame.minX) <= c.x && c.x < Float($0.frame.maxX) }) {
+            } else if let si = landingScreen(x: c.x, fromY: min(previousY, c.y)) {
                 let s = screens[si]
                 let j = min(Physics.mapSize - 1, max(0, Int((c.x - Float(s.frame.minX)) / Float(s.frame.width) * Float(Physics.mapSize))))
                 let landY = maps[si][j] + Float(s.frame.minY)
@@ -579,32 +674,43 @@ final class Snowpack {
     // MARK: Landing maps
 
     private func buildMaps() {
+        pileRevision &+= 1
         mapSurfaces = surfaces
         for (si, s) in screens.enumerated() {
-            let step = Float(s.frame.width) / Float(Physics.mapSize)
-            let left = Float(s.frame.minX), top = Float(s.frame.minY)
-            for j in 0..<Physics.mapSize {
-                maps[si][j] = .infinity
-                // All flakes fade at this line, even with no pile. Don't leave zero (invisible
-                // flakes at launch) or the height of a pile that was just switched off.
-                maps[si][Physics.mapSize + j] = Float(s.frame.height)
-                owner[si][j] = -1
-            }
-            for (k, surf) in surfaces.enumerated() {
-                if case .ground(let g) = surf.key, g != si { continue }
-                guard let p = piles[surf.key] else { continue }
-                let sx = Float(surf.x), sw = Float(surf.width)
-                let j0 = max(0, Int(ceil((sx - left) / step - 0.5)))
-                let j1 = min(Physics.mapSize - 1, Int(floor((sx + sw - left) / step - 0.5)))
-                guard j0 <= j1 else { continue }
-                let isGround = { if case .ground = surf.key { return true } else { return false } }()
-                for j in j0...j1 {
-                    let x = left + (Float(j) + 0.5) * step
-                    let col = min(p.h.count - 1, max(0, Int((x - sx) / Physics.colW)))
-                    let y = Float(surf.y) + surf.drop(column: col) - p.lift - p.h[col] - top
-                    if y < maps[si][j] { maps[si][j] = y; owner[si][j] = Int32(k) }
-                    if isGround { maps[si][Physics.mapSize + j] = y }
+            buildMap(for: s.frame, index: si, heights: &maps[si], owners: &owner[si])
+        }
+    }
+
+    /// Borrow both rows once per display instead of mutating nested arrays for every column.
+    private func buildMap(for screen: CGRect, index: Int, heights: inout [Float], owners: inout [Int32]) {
+        let step = Float(screen.width) / Float(Physics.mapSize)
+        let left = Float(screen.minX), top = Float(screen.minY)
+        for j in 0..<Physics.mapSize {
+            heights[j] = .infinity
+            // Even without a ground pile all flakes fade at the screen edge.
+            heights[Physics.mapSize + j] = Float(screen.height)
+            owners[j] = -1
+        }
+        for (k, surf) in surfaces.enumerated() {
+            if case .ground(let g) = surf.key, g != index { continue }
+            guard surf.overlaps(screen), surf.visibleTop?.isEmpty != true, let p = piles[surf.key] else { continue }
+            let sx = Float(surf.x), sw = Float(surf.width)
+            let j0 = max(0, Int(ceil((sx - left) / step - 0.5)))
+            let j1 = min(Physics.mapSize - 1, Int(floor((sx + sw - left) / step - 0.5)))
+            guard j0 <= j1 else { continue }
+            let isGround = surf.key == .ground(index)
+            let columns = p.h
+            for j in j0...j1 {
+                let x = left + (Float(j) + 0.5) * step
+                let col = min(columns.count - 1, max(0, Int((x - sx) / Physics.colW)))
+                let y = Float(surf.y) + surf.drop(column: col) - p.lift - columns[col] - top
+                if y < heights[j] {
+                    // A window without a ledge can't win the map itself, but flakes and
+                    // gifts shouldn't land on a hidden window behind it.
+                    if case .window = surf.key, !surf.visible(at: x) || covered(CGPoint(x: CGFloat(x), y: CGFloat(y + top)), nearerThan: surf.depth) { continue }
+                    heights[j] = y; owners[j] = Int32(k)
                 }
+                if isGround { heights[Physics.mapSize + j] = y }
             }
         }
     }

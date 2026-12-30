@@ -4,27 +4,29 @@ import SwiftUI
 /// preferences in the animation loop. This is a sample of settled snow, not a screen capture.
 struct SnowPreview: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let enabled, showSnow, windows, dock, ground, shading, wobble: Bool
+    private unowned let controller: Controller
+    private let enabled, windows, dock, ground, shading, wobble: Bool
     private let fps: Int
     private let density, wind, scale, depth: Double
     private let snow: Color
     private let cleared: Date?
     static let sky = Color(red: 0.13, green: 0.19, blue: 0.31)
 
-    init(_ c: Controller, home: Bool, fps: Int) {
+    init(_ c: Controller, fps: Int) {
+        controller = c
         self.fps = fps
         enabled = c.snowOn
-        showSnow = enabled || !home
         windows = c.onWindows
         dock = c.onDock
         ground = c.onGround
         shading = c.shading
         wobble = c.wobble
-        density = Double(c.snowfall.density)
-        wind = Double(c.wind.speed)
-        scale = Double(c.flakeScale)
-        depth = Double(c.depthScale)
-        let rgb = Controller.snowColors[c.snowColor].rgb
+        let weather = c.weather.current
+        density = Double(weather.snowfall.density)
+        wind = Double(weather.wind.speed)
+        scale = Double(weather.flakeScale)
+        depth = Double(weather.depthScale)
+        let rgb = Controller.snowColors[weather.snowColor].rgb
         snow = Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))
         cleared = c.clearedAt
     }
@@ -32,17 +34,17 @@ struct SnowPreview: View {
     var body: some View {
         let still = fps == 0 || reduceMotion
         TimelineView(.animation(minimumInterval: 1.0 / Double(max(1, fps)), paused: still)) { clock in
+            let snowfall = controller.previewSnowfall
             Canvas { context, size in
-                let t = still ? 0 : clock.date.timeIntervalSinceReferenceDate
                 // After Clear All Snow, show fresh snow building back up at preview speed.
                 let growth = still ? 1 : min(1, max(0, clock.date.timeIntervalSince(cleared ?? .distantPast) / 6))
-                draw(&context, size, t: t, growth: growth)
+                draw(&context, size, snowfall: snowfall, still: still, growth: growth)
             }
         }
         .background { Canvas { context, size in landscape(&context, size) } }
         .overlay(alignment: .topLeading) {
             if !enabled {
-                Text(showSnow ? "Preview · Desktop snow is off" : "Desktop snow is off")
+                Text("Preview · Desktop snow is off")
                     .font(.callout.weight(.medium)).foregroundStyle(.white)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Self.sky.opacity(0.9), in: RoundedRectangle(cornerRadius: 8)).padding(8)
@@ -75,10 +77,11 @@ struct SnowPreview: View {
         }
     }
 
-    private func draw(_ ctx: inout GraphicsContext, _ size: CGSize, t: Double, growth: Double) {
+    private func draw(_ ctx: inout GraphicsContext, _ size: CGSize, snowfall: NaturalSnowfall, still: Bool, growth: Double) {
+        let t = still ? 0 : snowfall.time
         let w = size.width, h = size.height
         guard w > 0, h > 0 else { return }
-        let pile = showSnow ? growth * depth * min(9, h * 0.055) : 0
+        let pile = growth * depth * min(9, h * 0.055)
         // Slide the front window briefly, then let its pile lean and spring back into place.
         let phase = t.truncatingRemainder(dividingBy: 10)
         let age = phase.truncatingRemainder(dividingBy: 5), direction: Double = phase < 5 ? 1 : -1
@@ -116,9 +119,9 @@ struct SnowPreview: View {
             ctx.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(tint))
         }
         if dock { mound(&ctx, on: tray, height: pile * 0.8) }
-        guard showSnow else { return }
-        let count = Int(min(140, max(40, w * h / 1200)) * density)
-        // One fill per opacity instead of up to 252 separate Canvas draws per frame.
+        let base = min(140, max(40, w * h / 1200)) * density
+        let count = Int((base * (still ? 1 : Double(snowfall.maximum))).rounded())
+        // One fill per opacity instead of a separate Canvas draw for every flake.
         for group in 0..<4 {
             var flakes = Path()
             for i in stride(from: group, to: count, by: 4) {
@@ -126,6 +129,7 @@ struct SnowPreview: View {
                 let speed = 18 + Double(i % 5) * 7, d = (1.6 + Double(i % 3)) * scale
                 let start = cos(seed) * 43758.5453
                 let y = (t * speed + (start - floor(start)) * (h + 10)).truncatingRemainder(dividingBy: h + 10) - 5
+                if !still && snowfall.varying && Double(i) + 0.5 > base * Double(snowfall.strength(age: (y + 5) / speed)) { continue }
                 let drift = wind * (y + 5) / speed + sin(t * 0.8 + seed) * 4
                 let x = ((r - floor(r)) * w + drift + w + 8).truncatingRemainder(dividingBy: w + 8) - 4
                 flakes.addEllipse(in: CGRect(x: x, y: y, width: d, height: d))

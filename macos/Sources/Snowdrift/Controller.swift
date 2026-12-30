@@ -5,8 +5,8 @@ import ServiceManagement
 /// Menu bar, settings, pause rules, displays and the Dock.
 ///
 /// Pausing: drawing *and* window polling stop entirely (0 CPU) while any reason holds: snow turned
-/// off, displays asleep, screen locked, screensaver running, no display. Low Power Mode caps drawing
-/// at 30 fps per display.
+/// off, displays asleep, screen locked, screensaver running, no display. Power changes adjust
+/// drawing rates in place without rebuilding the overlays or resetting piles.
 @MainActor
 final class Controller: NSObject {
     enum Snowfall: Int, CaseIterable { case light, medium, heavy
@@ -30,15 +30,25 @@ final class Controller: NSObject {
     private var pauseReasons: Set<PauseReason> = []
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let defaults = UserDefaults.standard
+    private var powerNotifications: PowerNotifications?
+    private var power = PowerState(source: .unknown, lowPowerMode: false, saverEnabled: true)
 
-    private(set) var snowfall: Snowfall {
-        get { Snowfall(rawValue: defaults.object(forKey: "snowfall") as? Int ?? 1) ?? .medium }
-        set { defaults.set(newValue.rawValue, forKey: "snowfall") }
+    var weather = Weather(defaults: .standard) {
+        didSet {
+            guard weather != oldValue else { return }
+            weather.save(to: defaults)
+            applySettings(previousSnowfall: oldValue.current.snowfall)
+        }
     }
-    private(set) var wind: Wind {
-        get { Wind(rawValue: defaults.object(forKey: "wind") as? Int ?? 1) ?? .breeze }
-        set { defaults.set(newValue.rawValue, forKey: "wind") }
+    var naturalSnowfall: Bool {
+        get { snowpack.snowfall.mode != .steady }
+        set {
+            defaults.set(newValue, forKey: "naturalSnowfall")
+            snowpack.snowfall.setMode(newValue ? .natural : .steady)
+            appWindow?.refresh()
+        }
     }
+    var previewSnowfall: NaturalSnowfall { snowpack.snowfall }
     private var santaVisits: Bool {
         get { defaults.object(forKey: "santaVisits") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "santaVisits") }
@@ -57,6 +67,7 @@ final class Controller: NSObject {
     /// `--snapshots DIR`: the visit's layers (with windows as boxes) saved as PNGs every 0.2 s, for tests.
     var snapshotDir: String?
     private var lastSnapshot: CFTimeInterval = 0
+    var snowmanDemo = false
 
     /// Keep the snow out of screen shares and recordings (on by default).
     private var hideFromSharing: Bool {
@@ -70,6 +81,7 @@ final class Controller: NSObject {
         set { defaults.set(newValue, forKey: "warnWhenBusy") }
     }
     private lazy var load = LoadWatch(meter: gpu.meter)
+    private var loadTask: Task<Void, Never>?
     private let busyNotice = BusyNotice()
     private let dockNotice = PermissionNotice()
     private let cornerNotice = PermissionNotice()
@@ -93,17 +105,14 @@ final class Controller: NSObject {
     // rarely/sometimes/often.
     static let snowColors: [(name: String, rgb: SIMD3<Float>)] = [("Pure white", [1, 1, 1]), ("Moonlight", [0.86, 0.91, 1]),
                                                                 ("Lilac", [0.92, 0.88, 1]), ("Warm", [1, 0.96, 0.88])]
-    // A preference from a newer build can point past the options in this one. Validate once,
-    // before either the controls, their preview or the renderer uses it as an array index.
-    private func int(_ key: String, _ fallback: Int, count: Int = 3) -> Int {
-        guard let value = defaults.object(forKey: key) as? Int, (0..<count).contains(value) else { return fallback }
-        return value
-    }
     private func bool(_ key: String) -> Bool { defaults.object(forKey: key) as? Bool ?? true }
-    var snowColor: Int { get { int("snowColor", 0, count: Self.snowColors.count) } set { defaults.set(newValue, forKey: "snowColor"); applySettings() } }
-    var flakeSize: Int { get { int("flakeSize", 1) } set { defaults.set(newValue, forKey: "flakeSize"); applySettings() } }
-    var pileDepth: Int { get { int("pileDepth", 1) } set { defaults.set(newValue, forKey: "pileDepth"); applySettings() } }
-    var santaOften: Int { get { int("santaOften", 1) } set { defaults.set(newValue, forKey: "santaOften"); applySettings() } }
+    var santaOften: Int {
+        get {
+            guard let value = defaults.object(forKey: "santaOften") as? Int, (0...2).contains(value) else { return 1 }
+            return value
+        }
+        set { defaults.set(newValue, forKey: "santaOften"); applySettings() }
+    }
     var shading: Bool { get { bool("shading") } set { defaults.set(newValue, forKey: "shading"); applySettings() } }
     var wobble: Bool { get { bool("wobble") } set { defaults.set(newValue, forKey: "wobble"); applySettings() } }
     var onWindows: Bool { get { bool("onWindows") } set { defaults.set(newValue, forKey: "onWindows"); applySettings() } }
@@ -112,14 +121,18 @@ final class Controller: NSObject {
     var showInMenuBar: Bool { get { bool("showInMenuBar") } set { defaults.set(newValue, forKey: "showInMenuBar"); buildMenu() } }
     var onGround: Bool { get { bool("onGround") } set { defaults.set(newValue, forKey: "onGround"); applySettings() } }
 
-    var flakeScale: Float { [0.7, 1, 1.5][flakeSize] }
-    var depthScale: Float { [0.5, 1, 1.6][pileDepth] }
-
     /// Puts the settings above into the snow, the renderers and Santa's schedule.
-    private func applySettings() {
-        let rgb = Self.snowColors[snowColor].rgb
-        for o in overlays { o.renderer.setLook(tint: rgb, flakeScale: flakeScale, shading: shading) }
-        snowpack.depthScale = depthScale
+    private func applySettings(previousSnowfall: Snowfall? = nil) {
+        let current = weather.current, rgb = Self.snowColors[current.snowColor].rgb
+        for (i, o) in overlays.enumerated() {
+            // Only a change of snowfall affects the baseline landing rate.
+            if let previousSnowfall, previousSnowfall != current.snowfall {
+                snowpack.setLandingRate(o.renderer.setDensity(current.snowfall.density), screen: i)
+            }
+            o.renderer.wind = current.wind.speed
+            o.renderer.setLook(tint: rgb, flakeScale: current.flakeScale, shading: shading)
+        }
+        if snowpack.depthScale != current.depthScale { snowpack.depthScale = current.depthScale }
         snowpack.wobble = wobble
         if snowpack.settle != (onWindows, onDock, onGround) { snowpack.setSettle(windows: onWindows, dock: onDock, ground: onGround) }
         visit.spacing = [2, 1, 0.5][santaOften]
@@ -130,23 +143,35 @@ final class Controller: NSObject {
     var busyThreshold: Double = 85
 
     init(gpu: GPU, dock: DockInfo, snowpack: Snowpack, tracker: WindowTracker, fps: Int,
-         screens: @escaping () -> [ScreenInfo], benchmarking: Bool = false) throws {
+         screens: @escaping () -> [ScreenInfo], testRun: Bool = false, naturalDemo: Bool = false) throws {
         self.gpu = gpu; self.dock = dock; self.snowpack = snowpack; self.tracker = tracker
         self.baseFPS = fps; self.screens = screens
         super.init()
+        snowpack.snowfall.setMode(naturalDemo ? .demo : (defaults.bool(forKey: "naturalSnowfall") ? .natural : .steady))
         statusItem.button?.image = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snowdrift")
         visit.enabled = santaVisits
+        visit.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         visitView.hideFromSharing = hideFromSharing
         snowpack.afterFrame = { [weak self] now in self?.visitFrame(now) }
         visit.onSurprise = { [weak self] s in
-            guard let self, !benchmarking else { return }     // test gifts don't count towards the collection
+            guard let self, !testRun else { return }     // test gifts don't count towards the collection
             self.giftsOpened += 1
             self.finds[s.rawValue, default: 0] += 1
             self.buildMenu()
         }
+        observeSystem()
+        refreshPower()
+        // A launch during display sleep missed the sleep notification. Pause polling too,
+        // but keep running if even one display is awake (e.g. an external monitor).
+        let displays = NSScreen.screens
+        if !displays.isEmpty, displays.allSatisfy({ screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return false }
+            return CGDisplayIsAsleep(id) != 0
+        }) {
+            pauseReasons.insert(.asleep)
+        }
         try buildOverlays()
         buildMenu()
-        observeSystem()
         busyNotice.onQuit = { NSApp.terminate(nil) }
         busyNotice.onNeverAgain = { [weak self] in self?.warnWhenBusy = false; self?.buildMenu() }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -156,7 +181,7 @@ final class Controller: NSObject {
         RunLoop.main.add(timer, forMode: .common)
         corners.log = snowpack.debugLog
         if snowpack.debugLog { print("corners: Screen Recording \(CornerProbe.allowed ? "allowed" : "not allowed")") }
-        if !benchmarking {
+        if !testRun {
             offerDockAccess()
             offerCorners()
         }
@@ -165,8 +190,9 @@ final class Controller: NSObject {
     /// Measure the real overlay, including window polling, Metal presentation and any requested visits.
     func benchmark(seconds: Double) {
         busyQuietUntil = .infinity
-        print("bench: \(gpu.device.name), requested \(baseFPS) fps, \(snowfall.title) snow, \(wind.title) wind; warming up 3 s")
+        print("bench: \(gpu.device.name), requested \(baseFPS) fps, \(weather.current.snowfall.title) snow, \(weather.current.wind.title) wind; warming up 3 s")
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+            print("bench: \(powerSummary); Smart Battery Saver \(smartBatterySaver ? "on" : "off")")
             for (i, o) in overlays.enumerated() {
                 let s = snowpack.screens[i], pacer = o.renderer.pacer
                 print("bench: screen \(i): \(Int(s.frame.width))×\(Int(s.frame.height)) pt, \(s.maxFPS) Hz, target \(pacer.target) fps, driver \(pacer.driver) Hz")
@@ -217,9 +243,10 @@ final class Controller: NSObject {
             readDock()
             measureCorners()
         } else if pauseReasons == [.off], appWindow?.needsReadings == true {
-            // System and Accuracy still show live readings with desktop snow off.
+            // System still shows live readings with desktop snow off.
             checkLoad()
         }
+        if pauseReasons.isEmpty || pauseReasons == [.off] { appWindow?.refreshPermissions() }
     }
 
     /// Precise Corners: every 2 s, windows seen for the first time get their corner measured once
@@ -251,12 +278,11 @@ final class Controller: NSObject {
         CornerProbe.requestAccess()
     }
 
-    /// The exact Dock, when Accessibility is allowed: re-read every 2 s (a tenth of a millisecond).
+    /// A changed Dock frame affects snow geometry only. Keep the settings window out of this timer.
     private func readDock() {
         guard dock.readExact() else { return }
         snowpack.dockChanged()
         if snowpack.debugLog { print("dock: \(dock.exact.map { "exact \($0)" } ?? "estimated (no Accessibility)") → platter \(snowpack.dockRect.map { "\($0)" } ?? "none")") }
-        buildMenu()
     }
 
     /// The one-time offer: on first launch, and once per new version if it was allowed before but
@@ -282,7 +308,16 @@ final class Controller: NSObject {
     /// Every 2 s. Five busy readings in a row (10 s): the notice, then quiet for 30 minutes. Nothing
     /// while the snow is paused (Snowdrift then uses nothing to free).
     private func checkLoad() {
-        guard let s = load.sample() else { return }
+        guard loadTask == nil else { return }
+        loadTask = Task { [weak self, load] in
+            let sample = await load.sample()
+            guard let self, !Task.isCancelled else { return }
+            self.loadTask = nil
+            if let sample { self.publishLoad(sample) }
+        }
+    }
+
+    private func publishLoad(_ s: LoadWatch.Sample) {
         lastLoad = s
         appWindow?.refreshLoad()
         if snowpack.debugLog {
@@ -303,6 +338,7 @@ final class Controller: NSObject {
     private func buildOverlays() throws {
         // Visit panels use the same display indices and frames as the snow overlays.
         CursorHider.set(hidden: false)
+        visit.resetPointerTracking()
         visitView.update(screens: snowpack.screens, hidden: true)
         for o in overlays { o.view.isPaused = true; o.view.delegate = nil; o.panel.orderOut(nil); o.panel.close() }
         overlays = []
@@ -346,7 +382,7 @@ final class Controller: NSObject {
 
         let renderer = try SnowRenderer(gpu: gpu, size: screen.frame.size, screenIndex: index,
                                         snowpack: snowpack, tracker: tracker,
-                                        density: snowfall.density, wind: wind.speed,
+                                        density: weather.current.snowfall.density, wind: weather.current.wind.speed,
                                         pacer: framePacer(for: index))
         snowpack.setLandingRate(renderer.landingRate, screen: index)
         view.delegate = renderer
@@ -355,9 +391,40 @@ final class Controller: NSObject {
         return (panel, view, renderer)
     }
 
+    // MARK: Smart Battery Saver
+
+    var smartBatterySaver: Bool {
+        get { bool("smartBatterySaver") }
+        set {
+            defaults.set(newValue, forKey: "smartBatterySaver")
+            refreshPower()
+        }
+    }
+
+    var powerSummary: String {
+        let source = power.source.description
+        guard pauseReasons.isEmpty else { return "\(source) · Snow paused" }
+        guard let limit = power.mode.desktopLimit else { return "\(source) · \(baseFPS) fps target" }
+        let system = power.lowPowerMode ? " · Low Power Mode" : ""
+        let preview = power.mode.previewFPS == 0 ? " · Still preview" : ""
+        return "\(source)\(system) · Up to \(min(baseFPS, limit)) fps\(preview)"
+    }
+
+    private func refreshPower() {
+        let next = PowerState.read(saverEnabled: smartBatterySaver)
+        guard next != power else { return }
+        let previous = power.mode
+        power = next
+        if power.mode != previous {
+            tracker.setPowerMode(power.mode)
+            applyFrameRates()
+        }
+        if snowpack.debugLog { print("power: \(powerSummary)") }
+        appWindow?.refresh()
+    }
+
     private func framePacer(for index: Int) -> FramePacer {
-        FramePacer(requested: baseFPS, display: snowpack.screens[index].maxFPS,
-                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, boosted: boosted)
+        FramePacer(requested: baseFPS, display: snowpack.screens[index].maxFPS, power: power.mode, boosted: boosted)
     }
 
     private func applyFrameRates() {
@@ -371,7 +438,7 @@ final class Controller: NSObject {
     }
 
     /// While the system moves windows (a Space switch), draw at the display's top rate so the snow keeps
-    /// up with them; back to the normal rate after. Low Power Mode always takes precedence.
+    /// up with them; back to the normal rate after. Energy limits always take precedence.
     private var boosted = false
     private func boostDuringSystemMotion(_ now: CFTimeInterval) {
         let want = now < snowpack.systemMotionUntil
@@ -384,13 +451,19 @@ final class Controller: NSObject {
 
     private func visitFrame(_ now: CFTimeInterval) {
         boostDuringSystemMotion(now)
+        // Wait for the first desktop frame: the Dock and landing surfaces are ready and
+        // a launch during display sleep won't spend the snowman's lifetime off screen.
+        if snowmanDemo {
+            visit.demoSnowman(in: snowpack, now: now)
+            snowmanDemo = false
+        }
         guard visit.needsFrame(at: now) else { return }
         let previousAction = appWindow == nil ? nil : santaAction
-        visit.frame(now: now, snowpack: snowpack, wind: wind.speed)
+        visit.frame(now: now, snowpack: snowpack, wind: weather.current.wind.speed, pointer: snowpack.pointer)
         if let previousAction, previousAction != santaAction { appWindow?.refresh() }
         let blizzard = visit.blizzard
         for o in overlays where o.renderer.blizzard != blizzard { o.renderer.blizzard = blizzard }
-        snowpack.growthBoost = 1 + 49 * blizzard                      // piles grow 50x as fast at its height
+        snowpack.blizzard = blizzard
         visitView.update(screens: snowpack.screens, hidden: !pauseReasons.isEmpty)
         // Only a fully opaque cane placed on the pointer's display can replace the real cursor.
         CursorHider.set(hidden: visitView.replacesPointer)
@@ -422,8 +495,7 @@ final class Controller: NSObject {
     // MARK: Pause rules
 
     var previewFPS: Int {
-        guard pauseReasons.isEmpty else { return 0 }
-        return ProcessInfo.processInfo.isLowPowerModeEnabled ? 15 : 30
+        pauseReasons.isEmpty ? power.mode.previewFPS : 0
     }
 
     private func setPaused(_ reason: PauseReason, _ on: Bool) {
@@ -442,22 +514,36 @@ final class Controller: NSObject {
         tracker.setRunning(!paused)
         if paused {                                                  // no frames: give the real pointer back
             busyStreak = 0
+            loadTask?.cancel()                                       // discard readings from before the pause
+            loadTask = nil
             lastLoad = nil
+            appWindow?.refreshLoad()
             load = LoadWatch(meter: gpu.meter)                      // don't count a long pause as a busy sample
+            snowpack.resetInput()
             visit.endCane()
+            visit.resetPointerTracking()
             CursorHider.set(hidden: false)
             visitView.update(screens: snowpack.screens, hidden: true)
         }
-        appWindow?.refresh()     // the preview follows sleep, lock and Low Power Mode too
+        appWindow?.refresh()     // the preview follows sleep and lock too
     }
 
     private func observeSystem() {
         let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [tracker] _ in tracker.orderMayHaveChanged() }
+        }
+        ws.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.visit.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+        }
         ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.setPaused(.asleep, true) }
         }
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setPaused(.asleep, false) }
+            MainActor.assumeIsolated {
+                self?.refreshPower()  // the adapter may have changed while the Mac slept
+                self?.setPaused(.asleep, false)
+            }
         }
         // Lock screen and screensaver are only announced as distributed notifications.
         let dn = DistributedNotificationCenter.default()
@@ -470,8 +556,9 @@ final class Controller: NSObject {
                 MainActor.assumeIsolated { self?.setPaused(reason, on) }
             }
         }
+        powerNotifications = PowerNotifications { [weak self] in self?.refreshPower() }
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.applyPause() }
+            MainActor.assumeIsolated { self?.refreshPower() }
         }
         // Displays: plugged in, removed, rearranged, or a menu bar / Dock size change.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -534,8 +621,14 @@ final class Controller: NSObject {
     }
 
     @objc private func openWindow() {
-        if appWindow == nil { appWindow = AppWindow(controller: self) { [weak self] in self?.appWindow = nil } }
+        if appWindow == nil {
+            appWindow = AppWindow(controller: self) { [weak self] in
+                self?.appWindow = nil
+                self?.tracker.orderMayHaveChanged()
+            }
+        }
         appWindow?.show()
+        tracker.orderMayHaveChanged()
     }
 
     /// Opening Snowdrift again (Finder, Launchpad, Spotlight) while it runs shows its window.
@@ -550,24 +643,6 @@ final class Controller: NSObject {
     var snowOn: Bool {
         get { !pauseReasons.contains(.off) }
         set { setPaused(.off, !newValue); buildMenu() }
-    }
-    var snowfallChoice: Int {
-        get { snowfall.rawValue }
-        set {
-            guard let choice = Snowfall(rawValue: newValue), choice != snowfall else { return }
-            snowfall = choice
-            for (i, o) in overlays.enumerated() { snowpack.setLandingRate(o.renderer.setDensity(choice.density), screen: i) }
-            buildMenu()
-        }
-    }
-    var windChoice: Int {
-        get { wind.rawValue }
-        set {
-            guard let choice = Wind(rawValue: newValue) else { return }
-            wind = choice
-            for o in overlays { o.renderer.wind = choice.speed }
-            buildMenu()
-        }
     }
     var santaOn: Bool {
         get { santaVisits }
@@ -587,15 +662,38 @@ final class Controller: NSObject {
         }
     }
     var canLaunchAtLogin: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+    // SwiftUI can read a toggle's binding many times per update. Query ServiceManagement
+    // off the render thread when System opens/regains focus, never from the binding.
+    private var loginItemEnabled: Bool?
+    private var loginQuery: Task<Void, Never>?
+    var loginItemLoaded: Bool { loginItemEnabled != nil }
+
+    func refreshLoginItem() {
+        guard canLaunchAtLogin, loginQuery == nil else { return }
+        loginQuery = Task { [weak self] in
+            let enabled = await Task.detached(priority: .utility) { SMAppService.mainApp.status == .enabled }.value
+            guard let self, !Task.isCancelled else { return }
+            self.loginQuery = nil
+            if self.loginItemEnabled != enabled {
+                self.loginItemEnabled = enabled
+                self.appWindow?.refresh()
+            }
+        }
+    }
+
     var launchAtLogin: Bool {
-        get { SMAppService.mainApp.status == .enabled }
+        get { loginItemEnabled ?? false }
         set {
+            loginQuery?.cancel()
+            loginQuery = nil
             let service = SMAppService.mainApp
             do { if newValue { try service.register() } else { try service.unregister() } } catch {
                 NSLog("Snowdrift: launch at login failed: \(error)")
             }
-            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            buildMenu()
+            let status = service.status
+            loginItemEnabled = status == .enabled
+            if status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            appWindow?.refresh()
         }
     }
     var collection: (opened: Int, finds: [String: Int]) {
@@ -650,6 +748,7 @@ extension Controller: NSMenuDelegate, NSMenuItemValidation {
 
     func menuWillOpen(_ menu: NSMenu) {
         CursorHider.set(hidden: false)
+        visit.resetPointerTracking()
         guard visit.caneHotspot != nil else { return }
         visit.endCane()
         // Ending the cane here can leave no more frames scheduled to remove its sprite.

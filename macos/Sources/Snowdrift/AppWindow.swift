@@ -37,6 +37,10 @@ final class AppWindow: NSObject {
             windowObservers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.visibilityChanged() }
             })
+            // A login item or permission may have changed while System Settings was in front.
+            windowObservers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.model.refreshStatus() }
+            })
             w.center()
             w.setFrameAutosaveName("SnowdriftWindow")
             window = w
@@ -74,8 +78,14 @@ final class AppWindow: NSObject {
 
     /// Something changed (from the menu bar or a gift): redraw.
     func refresh() { model.objectWillChange.send() }
-    var needsReadings: Bool { model.visible && (model.pane == .system || model.pane == .access) }
-    func refreshLoad() { if needsReadings { refresh() } }
+    var needsReadings: Bool { model.visible && model.pane == .system }
+    func refreshLoad() {
+        if needsReadings { model.usage.sample = model.c.lastLoad }
+    }
+
+    func refreshPermissions() {
+        if model.visible && model.pane == .access { model.refreshStatus() }
+    }
 
     private func closed() {
         for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
@@ -110,8 +120,32 @@ final class AppWindow: NSObject {
 final class AppModel: ObservableObject {
     unowned let c: Controller
     /// The section shown (kept here: SwiftUI's @State needs macro plugins the command-line tools lack).
-    var pane: Pane? = .home { willSet { objectWillChange.send() } }
-    var visible = false { willSet { objectWillChange.send() } }
+    var pane: Pane? = .home {
+        willSet { objectWillChange.send() }
+        didSet { if pane != oldValue { refreshStatus() } }
+    }
+    var visible = false {
+        willSet { objectWillChange.send() }
+        didSet { if visible { refreshStatus() } }
+    }
+    let usage = UsageReadings()
+    private(set) var permissions = (dock: false, corners: false)
+
+    func refreshStatus() {
+        guard visible else { return }
+        switch pane {
+        case .system:
+            usage.sample = c.lastLoad
+            c.refreshLoginItem()
+        case .access:
+            let current = (DockInfo.accessAllowed, CornerProbe.allowed)
+            if current != permissions {
+                objectWillChange.send()
+                permissions = current
+            }
+        default: break
+        }
+    }
     lazy var artwork = GiftArtwork.make()
     var update: Updates.State = .idle { willSet { objectWillChange.send() } }
     func checkForUpdates() {
@@ -138,6 +172,7 @@ private struct AppView: View {
 
     var body: some View {
         let pane = model.pane ?? .home
+        let weather = model.c.weather.current
         NavigationSplitView {
             List(selection: Binding(get: { model.pane }, set: { model.pane = $0 })) {
                 Section {
@@ -149,7 +184,7 @@ private struct AppView: View {
                             .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Snowdrift").font(.headline).foregroundStyle(.primary)
-                            Text(model.c.snowOn ? "\(model.c.snowfall.title) snow · \(model.c.wind.title)" : "Snow is off")
+                            Text(model.c.snowOn ? "\(weather.snowfall.title) snow · \(weather.wind.title)" : "Snow is off")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -191,21 +226,29 @@ private struct SnowPane: View {
         GeometryReader { geo in
             Form {
                 Section {
-                    SnowPreview(c, home: pane == .home, fps: model.visible ? c.previewFPS : 0)
-                        .frame(height: min(256, max(96, geo.size.height - (pane == .home ? 224 : 328))))
+                    SnowPreview(c, fps: model.visible ? c.previewFPS : 0)
+                        .frame(height: min(256, max(96, geo.size.height - (pane == .home ? 304 : pane == .snow ? 384 : 328))))
                 }
                 if pane == .look {
                     appearance
                 } else {
                     Section {
-                        if pane == .home { Toggle("Desktop snow", isOn: model.bind(\.snowOn)) }
-                        Picker("Snowfall", selection: model.bind(\.snowfallChoice)) {
-                            ForEach(Controller.Snowfall.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                        if pane == .home {
+                            WeatherPicker(selection: model.bind(\.weather.preset))
+                            Toggle("Desktop snow", isOn: model.bind(\.snowOn))
+                        }
+                        Picker("Snowfall", selection: model.bind(\.weather.current.snowfall)) {
+                            ForEach(Controller.Snowfall.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
                         if pane == .snow {
-                            Picker("Wind", selection: model.bind(\.windChoice)) {
-                                ForEach(Controller.Wind.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                            Picker("Wind", selection: model.bind(\.weather.current.wind)) {
+                                ForEach(Controller.Wind.allCases, id: \.self) { Text($0.title).tag($0) }
                             }
+                            Toggle(isOn: model.bind(\.naturalSnowfall)) {
+                                Text("Natural snowfall")
+                                Text("Snow gradually gets heavier or lighter and occasionally stops, then starts again.")
+                            }
+                            .help("Changes take several minutes. Your snowfall setting controls the usual intensity.")
                         }
                     }
                     .pickerStyle(.segmented)
@@ -230,23 +273,69 @@ private struct SnowPane: View {
     }
 
     @ViewBuilder private var appearance: some View {
-        let c = model.c
+        let color = model.c.weather.current.snowColor
         Section {
             LabeledContent("Snow colour") {
                 HStack(spacing: 12) {
-                    Text(Controller.snowColors[c.snowColor].name).foregroundStyle(.secondary)
+                    Text(Controller.snowColors[color].name).foregroundStyle(.secondary)
                     ForEach(Controller.snowColors.indices, id: \.self) { i in
-                        Swatch(index: i, selected: c.snowColor == i) { model.bind(\.snowColor).wrappedValue = i }
+                        Swatch(index: i, selected: color == i) { model.bind(\.weather.current.snowColor).wrappedValue = i }
                     }
                 }
             }
-            Picker("Flake size", selection: model.bind(\.flakeSize)) { Text("Small").tag(0); Text("Medium").tag(1); Text("Large").tag(2) }
-            Picker("Pile depth", selection: model.bind(\.pileDepth)) { Text("Thin").tag(0); Text("Medium").tag(1); Text("Deep").tag(2) }
+            Picker("Flake size", selection: model.bind(\.weather.current.flakeSize)) { Text("Small").tag(0); Text("Medium").tag(1); Text("Large").tag(2) }
+            Picker("Pile depth", selection: model.bind(\.weather.current.pileDepth)) { Text("Thin").tag(0); Text("Medium").tag(1); Text("Deep").tag(2) }
         }
         .pickerStyle(.segmented)
         Section {
             Toggle("Soft shading on snow piles", isOn: model.bind(\.shading))
             Toggle("Let snow lean and bounce on moving windows", isOn: model.bind(\.wobble))
+        }
+    }
+}
+
+private struct WeatherPicker: View {
+    @Binding var selection: Weather.Preset
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Weather.Preset.allCases, id: \.self) { preset in
+                Toggle(isOn: Binding(get: { selection == preset }, set: { if $0 { selection = preset } })) {
+                    VStack(spacing: 4) {
+                        Image(systemName: preset.symbol).font(.title2).frame(height: 24)
+                        Text(preset.title).font(.callout.weight(.medium)).lineLimit(1).minimumScaleFactor(0.85)
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .toggleStyle(.button)
+                .help(preset.detail)
+                .accessibilityLabel(preset.title)
+                .accessibilityHint(preset.detail)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Weather presets")
+    }
+}
+
+private extension Weather.Preset {
+    var symbol: String {
+        switch self {
+        case .gentle: "snowflake"
+        case .evening: "moon.stars.fill"
+        case .storm: "wind.snow"
+        case .custom: "slider.horizontal.3"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .gentle: "Light snow, calm air, small white flakes and thin piles."
+        case .evening: "Medium snow, a breeze, moonlight blue flakes and medium piles."
+        case .storm: "Heavy snow, strong wind, large white flakes and deep piles."
+        case .custom: "Return to your last manual snowfall, wind, colour, flake size and pile depth."
         }
     }
 }
@@ -322,11 +411,11 @@ private struct AccessPane: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section {
-                Permission(title: "Precise Dock", symbol: "dock.rectangle", permission: "Accessibility", on: DockInfo.accessAllowed,
+                Permission(title: "Precise Dock", symbol: "dock.rectangle", permission: "Accessibility", on: model.permissions.dock,
                            text: "Follows the Dock’s edges as you pin apps, open them or minimize windows.") { c.preciseDockTapped() }
             }
             Section {
-                Permission(title: "Precise Corners", symbol: "macwindow", permission: "Screen Recording", on: CornerProbe.allowed,
+                Permission(title: "Precise Corners", symbol: "macwindow", permission: "Screen Recording", on: model.permissions.corners,
                            text: "Reads a small area of each window’s top corner once so the snow follows its curve.") { c.preciseCornersTapped() }
             }
         }
@@ -342,26 +431,25 @@ private struct SystemPane: View {
             Section {
                 if c.canLaunchAtLogin {
                     Toggle("Launch at Login", isOn: model.bind(\.launchAtLogin))
+                        .disabled(!c.loginItemLoaded)
                 }
                 Toggle(isOn: model.bind(\.showInMenuBar)) { Text("Show in Menu Bar"); Text("If hidden, open Snowdrift from Applications to return here.") }
                 Toggle(isOn: model.bind(\.warnBusy)) { Text("Warn When Mac Is Busy"); Text("When CPU or GPU use stays at 85% or higher for 10 seconds.") }
                 Toggle("Hide from Screen Sharing", isOn: model.bind(\.hideSharing))
+                Toggle(isOn: model.bind(\.smartBatterySaver)) {
+                    Text("Smart Battery Saver")
+                    Text(c.powerSummary)
+                }
+                .help("Plugging in restores normal speed. macOS Low Power Mode still limits snow to 30 fps and the preview to 15 fps, even with this switch off.")
+            } footer: {
+                Text("On battery, limit snow to 30 fps and the preview to 15 fps. At 20% charge or less, limit snow to 20 fps and pause the preview.")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Section {
-                if let s = c.lastLoad {
-                    HStack(spacing: 12) {
-                        Usage(value: String(format: "%.1f%%", s.ownCPU), title: "CPU", note: "of one core")
-                        Usage(value: String(format: "%.1f%%", s.ownGPU), title: "GPU", note: "Metal draw time")
-                        Usage(value: String(format: "%.0f MB", s.ownMB), title: "Memory", note: "app footprint")
-                    }
-                } else {
-                    Text("Measuring…").foregroundStyle(.secondary)
-                }
+                UsageRow(readings: model.usage)
             } header: {
                 Text("Snowdrift usage · updated every 2 seconds")
-            } footer: {
-                Text("Snow pauses when your Mac locks, the display sleeps or the screen saver starts. Low Power Mode limits snow to 30 fps.")
-                    .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
@@ -412,13 +500,24 @@ enum Updates {
 
     /// The newest Mac release above `current`, from (tag, page) pairs, newest first or not.
     static func newer(than current: String, in releases: [(tag: String, url: URL)]) -> (String, URL)? {
-        func parts(_ v: String) -> [Int] { v.split(separator: ".").map { Int($0) ?? 0 } }
-        let mac = releases.compactMap { r -> (String, URL)? in
-            guard r.tag.hasPrefix("v"), parts(String(r.tag.dropFirst())).count >= 2 else { return nil }
-            return (String(r.tag.dropFirst()), r.url)
+        func parts(_ version: Substring) -> [UInt]? {
+            let fields = version.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 3, fields.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
+            let numbers = fields.compactMap { UInt($0) }
+            return numbers.count == 3 ? numbers : nil
         }
-        guard let best = mac.max(by: { parts($0.0).lexicographicallyPrecedes(parts($1.0)) }) else { return nil }
-        return parts(current).lexicographicallyPrecedes(parts(best.0)) ? best : nil
+        // 1.3.0-preview.5 precedes 1.3.0. Only the installed version may have a suffix.
+        let base = current.prefix { $0 != "-" }
+        let installed = parts(base) ?? [0, 0, 0]
+        var best: (version: [UInt], name: String, url: URL)?
+        for release in releases where release.tag.hasPrefix("v") {
+            let name = release.tag.dropFirst()
+            guard let version = parts(name),
+                  installed.lexicographicallyPrecedes(version) || (base != current && installed == version) else { continue }
+            if let best, !best.version.lexicographicallyPrecedes(version) { continue }
+            best = (version, String(name), release.url)
+        }
+        return best.map { ($0.name, $0.url) }
     }
 
     static func check() async -> State {
@@ -476,6 +575,28 @@ private struct Permission: View {
                 .tint(on ? nil : .accentColor)
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Publish only to the three live figures. Invalidating the sidebar and settings form
+/// on every sample can stall the main thread long enough to miss several snow frames.
+@MainActor
+final class UsageReadings: ObservableObject {
+    @Published var sample: LoadWatch.Sample?
+}
+
+private struct UsageRow: View {
+    @ObservedObject var readings: UsageReadings
+    var body: some View {
+        if let s = readings.sample {
+            HStack(spacing: 12) {
+                Usage(value: String(format: "%.1f%%", s.ownCPU), title: "CPU", note: "of one core")
+                Usage(value: String(format: "%.1f%%", s.ownGPU), title: "GPU", note: "Metal draw time")
+                Usage(value: String(format: "%.0f MB", s.ownMB), title: "Memory", note: "app footprint")
+            }
+        } else {
+            Text("Measuring…").foregroundStyle(.secondary)
+        }
     }
 }
 

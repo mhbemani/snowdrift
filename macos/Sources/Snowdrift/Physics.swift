@@ -6,6 +6,9 @@ enum Physics {
     static let mapSize = 512                  // landing-map entries per screen (GPU limit: 4 KB for both maps)
     static let maxClumps = 800                // falling lumps alive at once
     static let tick: Double = 1.0 / 20        // growth and slumping run at 20 Hz
+    // At 20 fps, four refreshes on a 75 Hz display take 53 ms; two on a 30 Hz display
+    // take 67 ms. Allow those steps in full, but don't replay a long stall or sleep.
+    static let maxFrameStep = 1.0 / 15
 
     // Growth
     static let fillTime: Float = 1067         // seconds for exposed snow to rise 10 pt (≈ 11 min to a window's full cover)

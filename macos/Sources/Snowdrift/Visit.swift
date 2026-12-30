@@ -160,7 +160,7 @@ final class Visit {
         var stays = false                    // after the throw he's a regular snowman (in `snowmen`)
         let look = SnowLook.roll()
     }
-    private static let throwBeats = (popIn: 0.5, windUp: 1.3, impact: 2.0, stay: 2.8, slide: 5.0)
+    nonisolated static let throwBeats = (popIn: 0.5, release: 1.3, impact: 2.0, stay: 2.8, slide: 5.0)
 
     /// Wishing star: the sky darkens, a star streaks across shedding glitter that drifts down while
     /// "Make a wish" fades in, then everything fades back. 10 s.
@@ -174,7 +174,7 @@ final class Visit {
     static let wishTime = 10.0
 
     enum Ball { case bottom, middle, head }
-    enum Pose { case rest, wave, windUp, followThrough, loose }
+    enum Pose: Equatable { case rest, wave(Float), throwing(angle: Float, holding: Bool) }
     struct Twig {
         let art: Art
         let length, angle: Float
@@ -212,11 +212,11 @@ final class Visit {
 
         // The throwing twig pivots at the shoulder. Release from the same spot as the held ball.
         private static let shoulder = SIMD2<Float>(25, 8)    // relative to the middle ball
-        private static let windUp: Float = -1.15
+        static let windUp: Float = -1.15
         static let ballSize: Float = 19
-        private var grip: SIMD2<Float> { Self.shoulder + rot([25 * front.length + 5, 0], Self.windUp) }
+        private func grip(at angle: Float) -> SIMD2<Float> { Self.shoulder + rot([25 * front.length + 5, 0], angle) }
         var hand: SIMD2<Float> {
-            let p = grip
+            let p = grip(at: Self.windUp)
             return SIMD2(p.x * side, p.y - 36) * body
         }
 
@@ -226,10 +226,10 @@ final class Visit {
             return local.y <= 4 * body && (belly || face)
         }
 
-        func part(_ ball: Ball, at p: SIMD2<Float>, pose: Pose = .loose, squash: Float = 1, angle: Float = 0, alpha: Float = 1,
-                  resting: Int = 0, into out: inout [Item]) {
+        func part(_ ball: Ball, at p: SIMD2<Float>, pose: Pose, face: Face = Face(), loose: Bool = false,
+                  squash: Float = 1, angle: Float = 0, alpha: Float = 1, resting: Int = 0, into out: inout [Item]) {
             let scale = (ball == .head ? head : body) * squash
-            let rotation = ball == .head ? angle + tilt : angle
+            let rotation = ball == .head ? angle + tilt + face.gaze.x * 0.065 : angle
             func layer(_ a: Art, size: SIMD2<Float>, offset: SIMD2<Float> = .zero, turnBy: Float = 0) {
                 let c = offset == .zero ? p : p + rot(SIMD2(offset.x * side, offset.y) * scale, rotation)
                 out.append(.sprite(Sprite(art: a.rawValue, x: c.x, y: c.y, w: size.x * scale * side, h: size.y * scale,
@@ -237,36 +237,42 @@ final class Visit {
             }
             switch ball {
             case .bottom:
-                if pose == .loose { layer(.looseBottom, size: [46, 46]) }
+                if loose { layer(.looseBottom, size: [46, 46]) }
                 else { layer(.snowBottom, size: [76, 68]) }
             case .middle:
-                if pose == .loose { layer(.looseMid, size: [48, 48]) }
+                if loose { layer(.looseMid, size: [48, 48]) }
                 let lift: Float = switch pose {
-                case .wave: -1.15 + 0.15 * front.angle
-                case .windUp: Self.windUp
-                case .followThrough: 0.42
-                default: front.angle
+                case .wave(let amount): front.angle + amount * (Self.windUp - 0.85 * front.angle)
+                case .throwing(let angle, _): angle
+                case .rest: front.angle
                 }
                 // Move the roots inwards on the smaller, detached ball. Both twigs spin with it.
-                layer(back.art, size: [-64 * back.length, 24], offset: [pose == .loose ? -18 : -24, 9], turnBy: -back.angle)
-                layer(front.art, size: [64 * front.length, 24], offset: pose == .loose ? [18, 8] : Self.shoulder, turnBy: lift)
-                if pose == .windUp { layer(.snowball, size: SIMD2(repeating: Self.ballSize), offset: grip) }
+                layer(back.art, size: [-64 * back.length, 24], offset: [loose ? -18 : -24, 9], turnBy: -back.angle)
+                layer(front.art, size: [64 * front.length, 24], offset: loose ? [18, 8] : Self.shoulder, turnBy: lift)
+                if case .throwing(_, true) = pose { layer(.snowball, size: SIMD2(repeating: Self.ballSize), offset: grip(at: lift)) }
                 if buttons { layer(.buttons, size: [104, 80]) }
                 if let scarf { layer(scarf, size: [104, 80]) }
             case .head:
                 layer(.snowHead, size: [60, 88])
-                // The eyes slide across the face as the carrot turns toward the viewer and foreshortens.
-                let yaw = abs(turn), length = 0.48 + 0.52 * yaw
-                layer(eyes, size: [28 * spacing, 14], offset: [2 + 7.5 * yaw, eyeY])
-                layer(nose, size: [32 * length, 20], offset: [2 + 2 * yaw + 12 * length, eyeY + 8.8])
+                // Only the face turns. Work in the head's mirrored coordinates so the hat,
+                // lighting, twigs and throwing hand never swap sides as the pointer crosses.
+                let yaw = max(-1, min(1, (turn + face.gaze.x) * side))
+                let y = eyeY + 3 * face.gaze.y
+                layer(eyes, size: [28 * spacing, 14 * face.open], offset: [2 + 7.5 * yaw, y])
+                // The carrot art is rooted at x = -12. Near straight ahead centre the visible
+                // tip instead, so even the short, off-centre carrot doesn't jump as it flips.
+                let length = (0.28 + 0.72 * abs(yaw)) * (yaw < 0 ? -1 : 1)
+                let centre: Float = nose == .carrotStub ? 7 : (nose == .carrotUp ? 0 : 3)
+                let reach = length * (centre + (12 - centre) * min(1, abs(yaw) * 4))
+                layer(nose, size: [32 * length, 20], offset: [2 + 2 * yaw + reach, y + 8.8])
                 if let hat { layer(hat, size: [60, 88]) }
             }
         }
 
-        func draw(at base: SIMD2<Float>, pose: Pose, squash: Float, alpha: Float = 1, resting: Int = 0, into out: inout [Item]) {
+        func draw(at base: SIMD2<Float>, pose: Pose, face: Face = Face(), squash: Float, alpha: Float = 1, resting: Int = 0, into out: inout [Item]) {
             part(.bottom, at: base - SIMD2(0, 30 * body * squash), pose: pose, squash: squash, alpha: alpha, resting: resting, into: &out)
             part(.middle, at: base - SIMD2(0, 36 * body * squash), pose: pose, squash: squash, alpha: alpha, resting: resting, into: &out)
-            part(.head, at: base - SIMD2(0, headUp * squash), pose: pose, squash: squash, alpha: alpha, resting: resting, into: &out)
+            part(.head, at: base - SIMD2(0, headUp * squash), pose: pose, face: face, squash: squash, alpha: alpha, resting: resting, into: &out)
         }
     }
 
@@ -278,10 +284,14 @@ final class Visit {
         var v = SIMD2<Float>.zero
         var born: Double, waveAt = -10.0, nextWave = 0.0
         var look = SnowLook.roll()
+        var face = Face()
+        var gazeVelocity = SIMD2<Float>.zero
+        var blinkAge = Double.random(in: 1.8...4.2)
+        var nearby = false
     }
     /// A snowball knocked off a snowman: tumbles, then shatters into snow where it lands.
     struct Piece {
-        var ball: Ball, look: SnowLook, p: SIMD2<Float>, v: SIMD2<Float>
+        var ball: Ball, look: SnowLook, pose: Pose, face: Face, p: SIMD2<Float>, v: SIMD2<Float>
         var angle: Float = 0, spin: Float = 0
         var radius: Float, snow: Float       // the ball's radius; how much snow it leaves (points²)
         var key: SurfaceKey?                 // the window it stood on (it may land back on it)
@@ -310,6 +320,7 @@ final class Visit {
     /// 3 s after that.
     var autoOpen: Double?
     var enabled = true
+    var reduceMotion = false
     /// `--santa-every S` (tests): a visit every S seconds instead of every 20–45 minutes.
     var testInterval: Double?
     /// How often Santa comes: 1 = every 20–45 minutes, 2 = half as often, 0.5 = twice as often.
@@ -331,6 +342,19 @@ final class Visit {
     /// Menu: Send Santa Now (and `--santa S` for tests).
     func sendNow(at time: Double? = nil) { nextAt = time ?? now; requested = true }
 
+    /// Positions sampled across a pause or a change of screen coordinates aren't a push.
+    func resetPointerTracking() { lastPointer = nil }
+
+    /// --snowman-demo: start with one regular snowman, without opening a gift or changing counts.
+    func demoSnowman(in sp: Snowpack, now: Double) {
+        guard !sp.screens.isEmpty else { return }
+        let s = sp.surfaces.first { $0.key == .dock } ?? sp.screenBottom(0)
+        let dx = Float(s.width) / 2, x = Float(s.x) + dx
+        let p = SIMD2(x, sp.snowTop(s.key, x: x) ?? Float(s.y))
+        snowmen.append(Snowman(id: nextID, state: .standing(s.key, dx: dx), p: p, born: now, nextWave: now + 1.5))
+        nextID += 1
+    }
+
     var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty || !snowmen.isEmpty || !pieces.isEmpty || blizzardAt != nil
         || !pitches.isEmpty || wish != nil || cane != nil || !dust.isEmpty }
 
@@ -351,8 +375,8 @@ final class Visit {
 
     // MARK: Frame
 
-    func frame(now: Double, snowpack sp: Snowpack, wind: Float) {
-        let dt = Float(min(now - last, 0.05))
+    func frame(now: Double, snowpack sp: Snowpack, wind: Float, pointer: SIMD2<Float>?) {
+        let dt = Float(min(now - last, Physics.maxFrameStep))
         guard now - last > 0.004 else { return }
         last = now
         self.now = now
@@ -371,11 +395,11 @@ final class Visit {
         stepGifts(dt, sp, wind: wind)
         for (surprise, p, key) in opened { begin(surprise, at: p, on: key, sp) }
         opened.removeAll()
-        stepSnowmen(dt, sp)
+        stepSnowmen(dt, sp, pointer: pointer)
         stepPieces(dt, sp)
         stepThrows(dt, sp)
         stepWish(dt)
-        stepCane(dt, sp)
+        stepCane(dt, sp, pointer: pointer)
         if let t0 = blizzardAt, now - t0 > Self.blizzardTime { blizzardAt = nil }
         sparks.removeAll { now - $0.t0 > 0.8 }
         for i in sparks.indices { sparks[i].v.y += 300 * dt; sparks[i].p += sparks[i].v * dt }
@@ -554,7 +578,7 @@ final class Visit {
                 g.p = SIMD2(Float(s.x) + dx, top)
                 g.angle *= 1 - min(1, 10 * dt)
                 if now >= g.nextWiggle { g.wiggleAt = now; g.nextWiggle = now + Double.random(in: 4.5...6) }
-                let target: Float = covered(g.p - SIMD2(0, 12), by: sp.surfaces, nearerThan: s.depth) ? 0 : 1
+                let target: Float = covered(g.p - SIMD2(0, 12), on: s, sp) ? 0 : 1
                 g.alpha += (target - g.alpha) * min(1, 12 * dt)
                 if now - g.landedAt > Self.giftLife { g.state = .fading(now) }
                 if let a = autoOpen, now - g.landedAt > a { opened.append((roll(), g.p, key)); popAt(g); g.state = .opening(now) }
@@ -593,7 +617,7 @@ final class Visit {
         var best: (y: Float, s: Surface)?
         func consider(_ s: Surface) {
             guard let top = sp.snowTop(s.key, x: x), top > prevY - 0.5, top <= y, top < best?.y ?? .infinity,
-                  !covered(SIMD2(x, top - 6), by: sp.surfaces, nearerThan: s.depth) else { return }
+                  !covered(SIMD2(x, top - 6), on: s, sp) else { return }
             best = (top, s)
         }
         if let target {
@@ -605,9 +629,13 @@ final class Visit {
         return best
     }
 
-    private func covered(_ p: SIMD2<Float>, by surfaces: [Surface], nearerThan depth: Float) -> Bool {
-        surfaces.contains { s in
-            s.height > 0 && s.depth < depth && p.x >= Float(s.x) && p.x < Float(s.x + s.width) && p.y >= Float(s.y) && p.y < Float(s.y + s.height)
+    private func covered(_ p: SIMD2<Float>, on surface: Surface, _ sp: Snowpack) -> Bool {
+        if case .window = surface.key {
+            return !surface.visible(at: p.x) || sp.covered(CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)), nearerThan: surface.depth)
+        }
+        // Edge deliveries can still land in front of a maximized app when no ledges are enabled.
+        return sp.surfaces.contains { s in
+            s.height > 0 && s.depth < surface.depth && p.x >= Float(s.x) && p.x < Float(s.x + s.width) && p.y >= Float(s.y) && p.y < Float(s.y + s.height)
         }
     }
 
@@ -664,6 +692,12 @@ final class Visit {
 
     // MARK: Surprises
 
+    /// Look a point inside the gift: its base can sit exactly on the seam above another screen.
+    private func giftScreen(at p: SIMD2<Float>, _ sp: Snowpack) -> Int? {
+        let point = CGPoint(x: CGFloat(p.x), y: CGFloat(p.y) - 1)
+        return sp.screens.firstIndex { $0.frame.contains(point) } ?? sp.screens.indices.first
+    }
+
     private func begin(_ surprise: Surprise, at p: SIMD2<Float>, on key: SurfaceKey, _ sp: Snowpack) {
         if sp.debugLog { print(String(format: "[%.1f] ", now) + "Santa's gift opened: \(surprise) at x \(Int(p.x)) on \(key)") }
         onSurprise?(surprise)
@@ -677,8 +711,8 @@ final class Visit {
         case .snowball:
             startThrow(near: p, sp)
         case .wish:
-            if let s = sp.screens.first(where: { Float($0.frame.minX) <= p.x && p.x < Float($0.frame.maxX) }) ?? sp.screens.first {
-                let r = s.frame, dir: Float = Bool.random() ? 1 : -1
+            if let si = giftScreen(at: p, sp) {
+                let r = sp.screens[si].frame, dir: Float = Bool.random() ? 1 : -1
                 let y0 = Float(r.minY) + Float(r.height) * Float.random(in: 0.12...0.22)
                 let a = SIMD2(Float(dir > 0 ? r.minX : r.maxX) - dir * 60, y0)
                 let b = SIMD2(Float(r.midX) + dir * Float(r.width) * 0.32, y0 + Float(r.height) * 0.22)
@@ -693,9 +727,9 @@ final class Visit {
 
     /// The thrower stands on the Dock if there is one on this screen, else at the very bottom.
     private func startThrow(near p: SIMD2<Float>, _ sp: Snowpack) {
-        guard let si = sp.screens.firstIndex(where: { Float($0.frame.minX) <= p.x && p.x < Float($0.frame.maxX) }) ?? sp.screens.indices.first else { return }
+        guard let si = giftScreen(at: p, sp) else { return }
         let r = sp.screens[si].frame
-        let dock = sp.surfaces.first { $0.key == .dock && $0.x < r.maxX && $0.x + $0.width > r.minX }
+        let dock = sp.surfaces.first { $0.key == .dock && r.contains(CGPoint(x: $0.x + $0.width / 2, y: $0.y)) }
         let x: Float, y: Float, stand: (key: SurfaceKey, dx: Float)
         if let d = dock, let top = sp.snowTop(.dock, x: Float(d.x + d.width / 2)) {
             x = Float(d.x) + Float(d.width) * Float.random(in: 0.2...0.8)
@@ -762,12 +796,12 @@ final class Visit {
             // The thrower: pops up, winds up, throws; then he stays as a regular snowman (`snowmen`).
             if !th.stays {
                 let squash = min(1, t / Float(b.popIn))
-                let pose: Pose = t < Float(b.popIn) ? .rest : (t < Float(b.windUp) ? .windUp : .followThrough)
+                let pose = th.look.throwPose(at: t, reduceMotion: reduceMotion)
                 th.look.draw(at: th.base, pose: pose, squash: squash, into: &out)
             }
             // The snowball flying at you: from his hand to the glass, growing as it comes.
-            if t >= Float(b.windUp) && t < Float(b.impact) {
-                let k = (t - Float(b.windUp)) / Float(b.impact - b.windUp)
+            if t >= Float(b.release) && t < Float(b.impact) {
+                let k = (t - Float(b.release)) / Float(b.impact - b.release)
                 let hand = th.base + th.look.hand
                 let toward: SIMD2<Float> = (th.hit - hand) * k
                 let arc = SIMD2<Float>(0, 90 * sin(Float.pi * k))
@@ -833,10 +867,11 @@ final class Visit {
         return simd_length(at - p) < 150 ? at : nil
     }
 
-    private func stepSnowmen(_ dt: Float, _ sp: Snowpack) {
-        let bottom = (sp.screens.map { Float($0.frame.maxY) }.max() ?? 0) + 60
-        let pointer = sp.pointer
-        let pointerV = pointer.flatMap { m in lastPointer.map { (m - $0) / max(dt, 0.001) } } ?? .zero
+    private func stepSnowmen(_ dt: Float, _ sp: Snowpack, pointer: SIMD2<Float>?) {
+        guard !snowmen.isEmpty else { lastPointer = nil; return }
+        let bottom = (sp.screens.lazy.map { Float($0.frame.maxY) }.max() ?? 0) + 60
+        let pointerV = pointer.flatMap { m in lastPointer.map { (m - $0) / dt } } ?? .zero
+        let speedSquared = simd_length_squared(pointerV)
         lastPointer = pointer
         var i = 0
         while i < snowmen.count {
@@ -846,16 +881,17 @@ final class Visit {
             case .standing(let key, let dx):
                 guard let at = ride(key, dx, from: f.p, sp) else { f.state = .falling; f.v = .zero; break }
                 f.p = at
-                if now >= f.nextWave { f.waveAt = now; f.nextWave = now + Double.random(in: 6...9) }
-                if now - f.born > Self.snowmanLife { f.state = .melting(now) }
+                if now - f.born > Self.snowmanLife { f.state = .melting(now); break }
                 // Hit the visible body and head, not the smaller loose balls or the twig tips.
-                let pushed = now - f.born > Self.pushGuard && simd_length(pointerV) > 40 && pointer.map { m in
+                let pushed = now - f.born > Self.pushGuard && speedSquared > 40 * 40 && pointer.map { m in
                     f.look.hit(m - f.p)
                 } == true
                 let tested = autoOpen.map { now - f.born > $0 + 3 } == true
                 if pushed || tested {
                     topple(f, push: tested ? SIMD2(400, -60) : pointerV, key: key)
                     keep = false
+                } else {
+                    f.react(now: now, dt: dt, pointer: pointer, moving: speedSquared > 0, reduceMotion: reduceMotion)
                 }
             case .falling:
                 let prevY = f.p.y
@@ -879,20 +915,22 @@ final class Visit {
         let base = SIMD2(max(-400, min(400, push.x * 0.35)), max(-300, min(0, push.y * 0.35)))
         let turn: Float = push.x >= 0 ? 1 : -1
         let body = f.look.body, head = f.look.head
+        let pose = f.pose(at: now)
         let balls: [(ball: Ball, up: Float, radius: Float, snow: Float)] = [
             (.bottom, 20 * body, 20 * body, 420), (.middle, 36 * body, 22 * body, 260),
             (.head, f.look.headUp, 25 * head, 200)]
         for (k, b) in balls.enumerated() {
             let fk = Float(k)
             let ratio = (b.ball == .head ? head : body) / Self.snowUnit
-            pieces.append(Piece(ball: b.ball, look: f.look, p: f.p - SIMD2(0, b.up),
+            pieces.append(Piece(ball: b.ball, look: f.look, pose: pose, face: f.face, p: f.p - SIMD2(0, b.up),
                                 v: base * (0.6 + 0.25 * fk) + SIMD2(Float.random(in: -40...40), -(60 + 50 * fk) + Float.random(in: -20...20)),
                                 spin: turn * Float.random(in: 2...6), radius: b.radius, snow: b.snow * ratio * ratio, key: key))
         }
     }
 
     private func stepPieces(_ dt: Float, _ sp: Snowpack) {
-        let bottom = (sp.screens.map { Float($0.frame.maxY) }.max() ?? 0) + 60
+        guard !pieces.isEmpty else { return }
+        let bottom = (sp.screens.lazy.map { Float($0.frame.maxY) }.max() ?? 0) + 60
         var i = 0
         while i < pieces.count {
             var p = pieces[i]
@@ -962,12 +1000,12 @@ final class Visit {
                          spin: Float.random(in: -4...4), art: Art.glitter0.rawValue + Int.random(in: 0..<4)))
     }
 
-    private func stepCane(_ dt: Float, _ sp: Snowpack) {
+    private func stepCane(_ dt: Float, _ sp: Snowpack, pointer: SIMD2<Float>?) {
         dust.removeAll { Float(now - $0.born) > $0.life }
         for i in dust.indices { dust[i].v.y += 40 * dt; dust[i].v *= 1 - min(1, 1.5 * dt); dust[i].p += dust[i].v * dt }
         guard var c = cane else { return }
         if now - c.t0 > Self.caneTime { cane = nil; return }
-        if let m = sp.pointer {
+        if let m = pointer {
             let first = c.p == .zero
             let moved = first ? 0 : simd_length(m - c.p)
             c.v += ((first ? .zero : (m - c.p) / max(dt, 0.001)) - c.v) * min(1, 12 * dt)
@@ -1102,11 +1140,10 @@ final class Visit {
             var squash: Float = 1, alpha: Float = 1
             if case .melting(let t0) = f.state { let k = Float(now - t0) / 2.5; squash = 1 - 0.6 * k; alpha = 1 - k }
             let rest = f.state == .falling ? 0 : f.id
-            let w = now - f.waveAt, waving = w < 1.2 && Int(w * 6) % 2 == 0
-            f.look.draw(at: f.p, pose: waving ? .wave : .rest, squash: squash, alpha: max(0, alpha), resting: rest, into: &out)
+            f.look.draw(at: f.p, pose: f.pose(at: now), face: f.face, squash: squash, alpha: max(0, alpha), resting: rest, into: &out)
         }
         for p in pieces {
-            p.look.part(p.ball, at: p.p, angle: p.angle, into: &out)
+            p.look.part(p.ball, at: p.p, pose: p.pose, face: p.face, loose: true, angle: p.angle, into: &out)
         }
         wishItems(into: &out)
         caneItems(into: &out)

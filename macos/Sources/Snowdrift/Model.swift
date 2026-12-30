@@ -11,6 +11,26 @@ struct ScreenInfo {
 
 enum SurfaceKey: Hashable { case window(CGWindowID), dock, ground(Int) }
 
+/// A solid foreground body, independent of whether its top can hold a pile.
+struct Occluder: Equatable {
+    let frame: CGRect
+    let depth: Float
+    var radius: Float = 0
+
+    /// Where the body crosses a horizontal line, matching occFragment's rounded corners.
+    func span(at y: CGFloat) -> Range<CGFloat>? {
+        guard frame.minY <= y, y < frame.maxY else { return nil }
+        let r = min(CGFloat(radius), min(frame.width, frame.height) / 2)
+        let dy = max(0, r - min(y - frame.minY, frame.maxY - y))
+        let inset = dy > 0 ? r - (r * r - dy * dy).squareRoot() : 0
+        return (frame.minX + inset)..<(frame.maxX - inset)
+    }
+
+    func contains(_ point: CGPoint) -> Bool {
+        frame.contains(point) && (radius == 0 || span(at: point.y)?.contains(point.x) == true)
+    }
+}
+
 /// Something snow can sit on, this frame. Snow sits *above* `y`.
 struct Surface {
     var key: SurfaceKey
@@ -25,10 +45,14 @@ struct Surface {
     /// How far in from each side the snow starts (halfway along the corner's curve; `profile` is still
     /// counted from the window's own side).
     var cornerOffset: Float = 0
-    /// The whole window, when the snow covers only part of its top: what it hides behind it.
-    var body: CGRect?
-    /// The window's corner rounding for hiding what's behind it (≈ its corner's radius).
-    var bodyRadius: Float = 0
+    /// Uncovered portions of the supporting edge, in global x. nil = all, [] = none.
+    var visibleTop: [Range<CGFloat>]?
+    func visible(at x: Float) -> Bool { visibleTop?.contains { $0.contains(CGFloat(x)) } ?? true }
+    /// Snow sits above the supporting edge. A ledge spanning two side-by-side
+    /// displays belongs to both, but a seam belongs only to the display above it.
+    func overlaps(_ screen: CGRect) -> Bool {
+        y > screen.minY && y <= screen.maxY && x < screen.maxX && x + width > screen.minX
+    }
     var vx: Float = 0, vy: Float = 0             // window velocity (pt/s, smoothed by the tracker)
 
     /// How far the top edge has curved down at local x (0 in the flat middle).

@@ -34,7 +34,7 @@ struct GiftArtwork {
                                               back: .init(art: .twigFork, length: 0.9, angle: -0.3),
                                               front: .init(art: .twigSprig, length: 1, angle: 0))
                     var items: [Visit.Item] = []
-                    look.draw(at: [33, 58], pose: .wave, squash: 1, into: &items)
+                    look.draw(at: [33, 58], pose: .wave(1), squash: 1, into: &items)
                     for case .sprite(let s) in items { draw(s) }
                 case .blizzard:
                     // On the desktop a blizzard is made of GPU particles, not an atlas sprite.

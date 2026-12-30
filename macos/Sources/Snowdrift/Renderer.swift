@@ -11,9 +11,10 @@ import MetalKit
 
 
 private struct Flake { var y0, size, alpha, soft, fall, swayAmp, swayFreq, phase, lands: Float }   // matches MSL
-private struct Uniforms {                       // 48 B, matches MSL
+private struct Uniforms {                       // 56 B, matches MSL
     var viewSize: SIMD2<Float>; var time: Float; var wind: Float; var dt: Float; var fade: Float = 1
-    var tint: (Float, Float, Float) = (1, 1, 1); var flakeScale: Float = 1; var shading: Float = 1; var pad: Float = 0
+    var tint: (Float, Float, Float) = (1, 1, 1); var flakeScale: Float = 1; var shading: Float = 1; var birthCount: Float = 0
+    var epoch: Float = 0, pad: Float = 0
 }
 private struct Occ { var r: SIMD4<Float>; var depth: Float; var radius: Float = 0, p1: Float = 0, p2: Float = 0 }   // 32 B, matches MSL
 private struct PileParams { var origin: SIMD2<Float>; var colW, depth, radius, startX, width: Float; var count: UInt32; var lean, squash, continuous: Float; var profileCount: UInt32 }   // 48 B
@@ -27,10 +28,11 @@ struct FramePacer {
     let driver: Int
     private var next: CFTimeInterval?
 
-    init(requested: Int, display: Int, lowPower: Bool = false, boosted: Bool = false) {
+    init(requested: Int, display: Int, power: PowerState.Mode = .normal, boosted: Bool = false) {
         let maximum = display > 0 ? display : max(1, requested)  // no useful refresh information yet
         let normal = min(max(1, requested), maximum)
-        target = lowPower ? min(30, normal) : (boosted ? maximum : normal)
+        if let limit = power.desktopLimit { target = min(limit, normal) }
+        else { target = boosted ? maximum : normal }
         driver = maximum % target == 0 ? target : maximum
     }
 
@@ -98,18 +100,19 @@ final class GPU {
 @MainActor
 final class SnowRenderer: NSObject, MTKViewDelegate {
     private let gpu: GPU
-    private var flakes: MTLBuffer
-    private var landed: MTLBuffer               // 4 bytes per flake, written by the flake vertex shader
+    private let flakes: MTLBuffer
+    private let landed: MTLBuffer               // 4 bytes per flake, written by the flake vertex shader
+    private let mediumCount, landingsPerFlake: Float
     private var count: Int
     private var uniforms: Uniforms
-    private let start = CACurrentMediaTime()
-    private var lastDraw = CACurrentMediaTime()
+    private var lastSnowTime: Double
+    private var lastStillFrame: UInt64?
     private let snowpack: Snowpack
     private let screenIndex: Int
     private let tracker: WindowTracker          // only for --debug outlines
     var pacer: FramePacer
     /// Landing flakes per second reaching the ground line on this screen (feeds pile growth).
-    private(set) var landingRate: Float
+    var landingRate: Float { Float(count) * landingsPerFlake }
 
     /// Horizontal wind (pt/s). Changing it shifts flakes sideways once (positions are closed-form).
     var wind: Float {
@@ -119,6 +122,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
 
     /// Appearance: the snow's colour (RGB multiplier), flake size, and soft shading on the piles.
     func setLook(tint: SIMD3<Float>, flakeScale: Float, shading: Bool) {
+        lastStillFrame = nil
         uniforms.tint = (tint.x, tint.y, tint.z); uniforms.flakeScale = flakeScale; uniforms.shading = shading ? 1 : 0
     }
 
@@ -135,7 +139,12 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
     init(gpu: GPU, size: CGSize, screenIndex: Int, snowpack: Snowpack, tracker: WindowTracker,
          density: Float, wind: Float, pacer: FramePacer) throws {
         self.gpu = gpu
-        (flakes, landed, count, landingRate) = try Self.makeFlakes(device: gpu.device, size: size, density: density)
+        lastSnowTime = snowpack.snowfall.time
+        mediumCount = Float(size.width * size.height) / 4500
+        count = max(1, Int(mediumCount * density))
+        let heavy = max(1, Int(mediumCount * Controller.Snowfall.heavy.density))
+        let capacity = Int(ceil(Float(heavy) * NaturalSnowfall.peak))
+        (flakes, landed, landingsPerFlake) = try Self.makeFlakes(device: gpu.device, size: size, count: capacity)
         uniforms = Uniforms(viewSize: [Float(size.width), Float(size.height)], time: 0, wind: wind, dt: 1.0 / 60)
         self.snowpack = snowpack
         self.screenIndex = screenIndex
@@ -144,10 +153,9 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    /// Flakes: one per 4500 pt² of screen at density 1. Written once to GPU memory, never touched again.
-    private static func makeFlakes(device: MTLDevice, size: CGSize, density: Float) throws
-        -> (MTLBuffer, MTLBuffer, Int, Float) {
-        let count = max(1, Int(Float(size.width * size.height) / 4500 * density))
+    /// The buffer fits a surge at Heavy. Lighter weather draws a prefix of the same particles.
+    private static func makeFlakes(device: MTLDevice, size: CGSize, count: Int) throws
+        -> (MTLBuffer, MTLBuffer, Float) {
         let h = Float(size.height)
         let data = (0..<count).map { _ -> Flake in
             let depth = pow(Float.random(in: 0...1), 3)                   // mostly small/far, few big/near
@@ -165,7 +173,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
               let landed = device.makeBuffer(length: 4 * count, options: .storageModeShared)
         else { throw GPUError.unavailable("flake buffers") }
         memset(landed.contents(), 0, 4 * count)
-        return (flakes, landed, count, rate)
+        return (flakes, landed, rate / Float(count))
     }
 
     /// Five times the normal snow, bigger and faster, none of it landing (the piles grow faster instead).
@@ -184,18 +192,76 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         return (flakes, landed, count)
     }
 
-    /// Change how much snow falls (rebuilds the flake buffer; returns the new landing rate).
+    /// Keep the existing trajectories even when switching presets.
     func setDensity(_ density: Float) -> Float {
-        let size = CGSize(width: CGFloat(uniforms.viewSize.x), height: CGFloat(uniforms.viewSize.y))
-        if let made = try? Self.makeFlakes(device: gpu.device, size: size, density: density) {
-            (flakes, landed, count, landingRate) = made
-        }
+        count = max(1, Int(mediumCount * density))
         return landingRate
+    }
+
+    /// Write bodies to depth before drawing any piles. Use the same pass for off-screen tests.
+    private static func encodeOccluders(_ enc: MTLRenderCommandEncoder, gpu: GPU, screen: ScreenInfo,
+                                        bodies: [Occluder], scratch: inout [Occ]) {
+        scratch.removeAll(keepingCapacity: true)
+        for body in bodies where body.frame.intersects(screen.frame) {
+            let b = body.frame
+            let rect = SIMD4(Float(b.minX - screen.frame.minX), Float(b.minY - screen.frame.minY), Float(b.width), Float(b.height))
+            scratch.append(Occ(r: rect, depth: body.depth, radius: body.radius))
+        }
+        if screen.menuBar > 0 {
+            scratch.append(Occ(r: [0, 0, Float(screen.frame.width), Float(screen.menuBar)], depth: 0.05))
+        }
+        guard !scratch.isEmpty else { return }
+        enc.setRenderPipelineState(gpu.occPipeline)
+        enc.setDepthStencilState(gpu.depthWrite)
+        let strideBytes = MemoryLayout<Occ>.stride, batch = 4096 / strideBytes
+        for chunk in stride(from: 0, to: scratch.count, by: batch) {
+            let n = min(batch, scratch.count - chunk)
+            scratch.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + chunk * strideBytes, length: n * strideBytes, index: 0) }
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: n)
+        }
+    }
+
+    /// A rectangular full-screen window can hide every pile. Keep simulating them,
+    /// but skip the depth pass entirely when there's nothing left to draw in front.
+    private static func encodePiles(_ enc: MTLRenderCommandEncoder, gpu: GPU, screen: ScreenInfo, index: Int,
+                                    bodies: [Occluder], surfaces: [Surface], piles: [SurfaceKey: Pile], scratch: inout [Occ]) {
+        let area = screen.frame.divided(atDistance: screen.menuBar, from: .minYEdge).remainder
+        let cover = bodies.first { $0.radius == 0 && $0.frame.contains(area) }?.depth ?? .infinity
+        var started = false
+        // Blend back to front. Piles test the window depths but don't write them.
+        for s in surfaces.reversed() {
+            guard s.depth <= cover, s.overlaps(screen.frame), s.visibleTop?.isEmpty != true, let p = piles[s.key] else { continue }
+            if case .ground(let g) = s.key, g != index { continue }
+            if !started {
+                encodeOccluders(enc, gpu: gpu, screen: screen, bodies: bodies, scratch: &scratch)
+                enc.setRenderPipelineState(gpu.pilePipeline)
+                enc.setDepthStencilState(gpu.depthTestOnly)
+                started = true
+            }
+            encodePile(enc, s, p, screen: screen.frame)
+        }
+    }
+
+    /// The depth pass clips individual pixels. A scissor also clips the whole column
+    /// wherever the edge holding it is behind a nearer window, even above that window.
+    private static func encodePile(_ enc: MTLRenderCommandEncoder, _ s: Surface, _ p: Pile, screen: CGRect) {
+        let ox = Float(screen.minX), oy = Float(screen.minY)
+        guard let runs = s.visibleTop else { return drawPile(enc, s, p, ox: ox, oy: oy) }
+        guard !runs.isEmpty else { return }
+        let width = Int(screen.width), height = Int(screen.height)
+        for run in runs {
+            let left = max(0, Int(ceil(run.lowerBound - screen.minX - 0.5)))
+            let right = min(width, Int(ceil(run.upperBound - screen.minX - 0.5)))
+            guard right > left else { continue }
+            enc.setScissorRect(MTLScissorRect(x: left, y: 0, width: right - left, height: height))
+            drawPile(enc, s, p, ox: ox, oy: oy)
+        }
+        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: width, height: height))
     }
 
     /// One pile's draw calls. setVertexBytes is capped at 4 KB = 1024 floats: long piles go in chunks
     /// sharing one column.
-    static func encodePile(_ enc: MTLRenderCommandEncoder, _ s: Surface, _ p: Pile, ox: Float, oy: Float) {
+    private static func drawPile(_ enc: MTLRenderCommandEncoder, _ s: Surface, _ p: Pile, ox: Float, oy: Float) {
         let n = p.h.count
         var start = 0
         while start < n - 1 || (n == 1 && start == 0) {
@@ -203,7 +269,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
             // The slide's part of a column not applied yet is drawn too, so sliding snow glides instead of
             // stepping 2 pt at a time; lean and squash are the wobble (stepWobble).
             var params = PileParams(origin: [Float(s.x) - ox + Float(start) * Physics.colW + p.slideOffset, Float(s.y) - oy - p.lift],
-                                    colW: Physics.colW, depth: s.body == nil ? s.depth - 0.001 : s.depth + 0.0005, radius: s.radius,   // a window's snow: just behind it
+                                    colW: Physics.colW, depth: s.key == .dock ? s.depth - 0.001 : s.depth.nextUp, radius: s.radius,
                                     startX: Float(start) * Physics.colW, width: Float(s.width), count: UInt32(end - start),
                                     lean: p.lean, squash: p.squash, continuous: s.continuous ? 1 : 0, profileCount: UInt32(s.profile?.count ?? 0))
             p.h.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + start * 4, length: (end - start) * 4, index: 0) }
@@ -217,9 +283,55 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
     }
 
     /// `--pile-test`: piles drawn off-screen with the real pipeline at 1× (as on screen), over a flat
-    /// background, for checking the look. Returns BGRA pixels, `size` points = pixels.
-    static func renderPiles(gpu: GPU, size: CGSize, piles: [(Surface, Pile)], background: MTLClearColor) -> [UInt8]? {
-        let (w, h) = (Int(size.width), Int(size.height))
+    /// background, for checking the look. Returns BGRA pixels, one per point.
+    static func renderPiles(gpu: GPU, screen: ScreenInfo, piles: [(Surface, Pile)], occluders: [Occluder] = [],
+                            background: MTLClearColor) -> [UInt8]? {
+        let (w, h) = (Int(screen.frame.width), Int(screen.frame.height))
+        return renderOffscreen(gpu: gpu, width: w, height: h, background: background) { enc in
+            var u = Uniforms(viewSize: [Float(w), Float(h)], time: 0, wind: 0, dt: 1.0 / 60)
+            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            var scratch: [Occ] = []
+            encodePiles(enc, gpu: gpu, screen: screen, index: 0, bodies: occluders, surfaces: piles.map { $0.0 },
+                        piles: Dictionary(uniqueKeysWithValues: piles.map { ($0.0.key, $0.1) }), scratch: &scratch)
+        }
+    }
+
+    /// Draw the second triangle alone first: vertices 1–3 must know they landed
+    /// even if the GPU hasn't run vertex 0 (the only writer) yet.
+    static func checkFlakeLanding(gpu: GPU) -> [String] {
+        guard let state = gpu.device.makeBuffer(length: 4, options: .storageModeShared) else { return ["flake: no state buffer"] }
+        state.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        var f = Flake(y0: 290.5, size: 5, alpha: 0.88, soft: 0.45, fall: 60, swayAmp: 0, swayFreq: 1, phase: 0, lands: 1)
+        // At t=7 the flake is half a point below the ledge, one point of travel per frame.
+        let cases: [(String, Float, Float, Int, Bool)] = [
+            ("already below a new ledge", 7, 200, 1, true), ("before writer", 7, 280, 1, false),
+            ("crossing", 7, 280, 0, false), ("ledge removed", 7.1, 400, 0, false), ("next trip", 14, 400, 0, true)
+        ]
+        var failures: [String] = []
+        for (name, time, land, start, visible) in cases {
+            let pixels = renderOffscreen(gpu: gpu, width: 640, height: 400, background: MTLClearColorMake(0, 0, 0, 0)) { enc in
+                var u = Uniforms(viewSize: [640, 400], time: time, wind: 0, dt: 1.0 / 60)
+                let maps = [Float](repeating: land, count: 512) + [Float](repeating: 400, count: 512)
+                enc.setRenderPipelineState(gpu.flakePipeline)
+                enc.setDepthStencilState(gpu.depthOff)
+                enc.setVertexBytes(&f, length: MemoryLayout<Flake>.stride, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                maps.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 2) }
+                enc.setVertexBuffer(state, offset: 0, index: 3)
+                enc.setVertexBytes(&f, length: MemoryLayout<Flake>.stride, index: 4) // no varying weather
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: start, vertexCount: 4 - start)
+            }
+            guard let pixels else { return ["flake: couldn't render \(name)"] }
+            let count = stride(from: 3, to: pixels.count, by: 4).reduce(0) { $0 + (pixels[$1] > 0 ? 1 : 0) }
+            if visible ? !(1...36).contains(count) : count != 0 { failures.append("flake: \(name) drew \(count) pixels") }
+        }
+        return failures
+    }
+
+    private static func renderOffscreen(gpu: GPU, width w: Int, height h: Int, background: MTLClearColor,
+                                        draw: (MTLRenderCommandEncoder) -> Void) -> [UInt8]? {
         let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         cd.usage = [.renderTarget]; cd.storageMode = .shared
         let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: GPU.depthFormat, width: w, height: h, mipmapped: false)
@@ -231,34 +343,43 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         pass.colorAttachments[0].clearColor = background; pass.colorAttachments[0].storeAction = .store
         pass.depthAttachment.texture = depth; pass.depthAttachment.loadAction = .clear; pass.depthAttachment.clearDepth = 1
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
-        var u = Uniforms(viewSize: [Float(w), Float(h)], time: 0, wind: 0, dt: 1.0 / 60)
-        enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-        enc.setRenderPipelineState(gpu.pilePipeline)
-        enc.setDepthStencilState(gpu.depthTestOnly)
-        for (s, p) in piles { encodePile(enc, s, p, ox: 0, oy: 0) }
+        draw(enc)
         enc.endEncoding()
         cmd.commit(); cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
         var px = [UInt8](repeating: 0, count: w * h * 4)
         color.getBytes(&px, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
         return px
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange newSize: CGSize) {
+        lastStillFrame = nil
         uniforms.viewSize = [Float(view.bounds.width), Float(view.bounds.height)]
     }
 
     func draw(in view: MTKView) {
         let now = CACurrentMediaTime()
-        guard pacer.shouldDraw(at: now) else { return }
+        guard !view.isPaused, pacer.shouldDraw(at: now) else { return }
         snowpack.frame(now: now)
         guard screenIndex < snowpack.screens.count else { return }        // displays just changed
 
-        // ponytail: time wraps every hour so Float keeps sub-ms precision; all flakes jump once
-        // per hour (invisible in falling snow). Pass a Double split if that ever shows.
-        uniforms.time = Float((now - start).truncatingRemainder(dividingBy: 3600))
-        uniforms.dt = Float(min(now - lastDraw, 0.1))
-        lastDraw = now
+        // Keep simulation, pointer and visits live, but don't acquire a drawable
+        // or resubmit identical piles when Natural snowfall has cleared the sky.
+        let still = gpu.rectPipeline == nil ? snowpack.stillFrame : nil
+        if let still, still == lastStillFrame {
+            lastSnowTime = snowpack.snowfall.time
+            return
+        }
+
+        // Split on a multiple of the history length. Preserve flake paths across the old
+        // hourly reset, but keep the clock used for each frame precise throughout the day.
+        let snowfall = snowpack.snowfall
+        let epoch = floor(snowfall.time / 4096) * 4096
+        uniforms.time = Float(snowfall.time - epoch)
+        uniforms.epoch = Float(epoch)
+        uniforms.birthCount = snowfall.varying ? Float(count) : 0
+        // Each display checks crossings on the weather clock, excluding pauses.
+        uniforms.dt = Float(snowfall.time - lastSnowTime)
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let cmd = gpu.queue.makeCommandBuffer(), let enc = cmd.makeRenderCommandEncoder(descriptor: pass)
         else { return }
@@ -267,33 +388,9 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
 
-        // 1. Occluders: depth only.
-        occ.removeAll(keepingCapacity: true)
-        for s in snowpack.surfaces {
-            if case .ground = s.key { continue }
-            let b = s.body ?? CGRect(x: s.x, y: s.y, width: s.width, height: s.height)   // the whole window, rounded like it
-            occ.append(Occ(r: [Float(b.minX) - ox, Float(b.minY) - oy, Float(b.width), Float(b.height)], depth: s.depth, radius: s.bodyRadius))
-        }
-        let ms = snowpack.screens[screenIndex].menuBar
-        if ms > 0 { occ.append(Occ(r: [0, 0, Float(screen.width), Float(ms)], depth: 0.05)) }
-        if !occ.isEmpty {
-            enc.setRenderPipelineState(gpu.occPipeline)
-            enc.setDepthStencilState(gpu.depthWrite)
-            for chunk in stride(from: 0, to: occ.count, by: 128) {
-                let n = min(128, occ.count - chunk)
-                occ.withUnsafeBytes { enc.setVertexBytes($0.baseAddress! + chunk * MemoryLayout<Occ>.stride, length: n * MemoryLayout<Occ>.stride, index: 0) }
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: n)
-            }
-        }
-
-        // 2. Piles, hidden where a nearer window covers them.
-        enc.setRenderPipelineState(gpu.pilePipeline)
-        enc.setDepthStencilState(gpu.depthTestOnly)
-        for s in snowpack.surfaces {
-            guard s.x < screen.maxX, s.x + s.width > screen.minX, let p = snowpack.piles[s.key] else { continue }
-            if case .ground(let g) = s.key, g != screenIndex { continue }
-            Self.encodePile(enc, s, p, ox: ox, oy: oy)
-        }
+        // 1–2. Window masks (including windows that can't collect snow), then piles.
+        Self.encodePiles(enc, gpu: gpu, screen: snowpack.screens[screenIndex], index: screenIndex, bodies: snowpack.occluders,
+                         surfaces: snowpack.surfaces, piles: snowpack.piles, scratch: &occ)
 
         // 3. Falling flakes, in front of everything.
         enc.setDepthStencilState(gpu.depthOff)
@@ -301,7 +398,14 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
         enc.setVertexBuffer(flakes, offset: 0, index: 0)
         snowpack.maps[screenIndex].withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 2) }
         enc.setVertexBuffer(landed, offset: 0, index: 3)
-        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
+        let visible = Int((Float(count) * snowfall.maximum).rounded())
+        if snowfall.varying {
+            snowfall.history.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 4) }
+        } else if visible > 0 || blizzard > 0.01 {
+            // The shader doesn't read history in steady weather. Metal still needs a bound buffer.
+            enc.setVertexBuffer(flakes, offset: 0, index: 4)
+        }
+        if visible > 0 { enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: visible) }
 
         // 3b. The blizzard: its own flakes, blown hard sideways, faded in and out.
         if blizzard > 0.01 {
@@ -310,6 +414,7 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
             }
             if let b = blizzardFlakes {
                 var u = uniforms
+                u.birthCount = 0
                 u.wind += 240
                 u.fade = blizzard
                 enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
@@ -344,6 +449,8 @@ final class SnowRenderer: NSObject, MTKViewDelegate {
             if cb.status == .completed { meter.add(cb.gpuEndTime - cb.gpuStartTime, screen: screenIndex) }
         }
         cmd.commit()
+        lastSnowTime = snowfall.time
+        lastStillFrame = still
     }
 
     private func drawOutlines(_ enc: MTLRenderCommandEncoder, _ pipeline: MTLRenderPipelineState, screen: CGRect) {
