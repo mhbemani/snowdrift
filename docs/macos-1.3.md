@@ -1,15 +1,40 @@
 # Snowdrift for macOS: 1.3.0 release checks
 
-[macOS 1.3.0](https://github.com/mhbemani/snowdrift/releases/tag/v1.3.0) includes the
-[Phase 3 features](phase-3.md), settings window and diagonal flash fix.
-See the [release notes](macos-1.3-release-notes.md). Windows has a [separate checklist](windows-phase-1.md).
+The 1.3.0 Mac candidate includes the settings window, weather, living snowmen and
+[approved snowball replacement](snowball-study-v3.md). See the
+[release notes](macos-1.3-release-notes.md). Windows release work is postponed
+until the owner confirms HP availability.
 
-**Final ZIP:** `Snowdrift-1.3.0.zip`, SHA-256
+## Snowball replacement · January 1, 2027
+
+The owner approved the appearance and requested Mac testing and GitHub publication.
+The release source starts from the earlier Mac candidate at `eec94cb` and adds the
+approved, optimized effect. Windows code and its packaged atlas are unchanged.
+The old GitHub draft asset is being replaced; its recorded hash below is historical.
+
+The new universal ZIP is `Snowdrift-1.3.0.zip`, SHA-256:
+`958c42a64db072ca55b9ba06a46e9d76ed154ff52b1f40376b085c47d2c577a4`.
+Executable SHA-256: `8ade7f052f2ff8e90784c369a0503281026c10806e6888bd5c29e267585bcd10`.
+
+The extracted ZIP passed strict ad-hoc signature verification with the stable
+`com.mhbemani.snowdrift` designated requirement. Both arm64 and x86_64 target
+macOS 14. Both slices passed `--selftest` and the offscreen Metal `--pile-test`
+(on Apple Silicon and under Rosetta respectively). License resources match the
+source. All 781 exported snowball frames from each slice, plus reduced motion,
+match the approved effect exactly at the capture precision.
+
+Live desktop, upgrade and GitHub verification results follow after completion.
+Rosetta does not cover physical Intel graphics; mixed physical displays, actual
+battery/sleep transitions and permission/login flows remain the hardware checks
+listed at the end of this report. The app remains ad-hoc signed and not notarized.
+
+## Earlier draft · December 31, 2026
+
+The earlier unpublished GitHub draft targeted `eec94cb`. Its ZIP hash was
 `0e9667c46b9d6cd14d94d3a9322382bef64c7895518789da95f3d64257dd4fec`.
-The final package adds `LICENSE` and `NOTICE` inside the app and is re-signed with the
-same designated requirement. The machine code of both slices matches the tested candidate.
-After extraction, strict signature verification, `--selftest` and `--pile-test` passed on
-Apple Silicon and under Rosetta. The earlier candidate checksum below is for comparison only.
+Its Mac CI job was cancelled before any setup steps because a runner was not
+available; the Windows job passed. These observations concern that earlier
+source and asset, not the replacement.
 
 ## Release retest · 2026-12-31
 

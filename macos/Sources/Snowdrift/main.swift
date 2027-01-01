@@ -9,6 +9,8 @@
 //   --log         print why snow leaves a window
 //   --santa S     send Santa S seconds after start (otherwise he comes every 20–45 minutes)
 //   --snowman-demo    put a snowman on the desktop immediately, without opening a gift
+//   --snowball-demo   throw a snowball immediately, without changing the collection
+//   --snowball-study FILE  export a repeatable animation for the art review (JSON)
 //   --natural-demo    try a short flurry, clearing and restart without saving the setting
 //   --santa-every S  a visit every S seconds, for testing (only one sleigh flies at a time)
 //   --surprise-cycle  each opened gift brings the next surprise in turn (tests; normally a weighted roll)
@@ -32,6 +34,7 @@ struct Options {
     var santa: Double?
     var santaEvery: Double?
     var snowmanDemo = false
+    var snowballDemo = false
     var naturalDemo = false
     var surpriseCycle = false
     var autoOpen: Double?
@@ -54,6 +57,7 @@ struct Options {
         santa = value("--santa").map { min(3600, max(0, $0)) }
         santaEvery = value("--santa-every").map { min(3600, max(1, $0)) }
         snowmanDemo = args.contains("--snowman-demo")
+        snowballDemo = args.contains("--snowball-demo")
         naturalDemo = args.contains("--natural-demo")
         surpriseCycle = args.contains("--surprise-cycle")
         autoOpen = value("--auto-open").map { min(600, max(0, $0)) }
@@ -90,6 +94,12 @@ struct Options {
     return Float(width / (mm.width / 10))
 }
 
+if let i = CommandLine.arguments.firstIndex(of: "--snowball-study"), i + 1 < CommandLine.arguments.count {
+    do { try snowballStudy(to: CommandLine.arguments[i + 1]) }
+    catch { fputs("snowball study: \(error)\n", stderr); exit(1) }
+    exit(0)
+}
+
 let options = Options(CommandLine.arguments)
 if CommandLine.arguments.contains("--bench"), options.bench == nil || options.seconds != nil || options.windowShots != nil {
     fputs("Use --bench SECONDS without --seconds or --window-shots.\n", stderr)
@@ -124,7 +134,7 @@ let controller: Controller
 do {
     controller = try Controller(gpu: try GPU(device: device, debug: options.debug), dock: dock, snowpack: snowpack,
                                 tracker: tracker, fps: options.fps, screens: currentScreens,
-                                testRun: options.bench != nil || options.snowmanDemo || options.naturalDemo,
+                                testRun: options.bench != nil || options.snowmanDemo || options.snowballDemo || options.naturalDemo,
                                 naturalDemo: options.naturalDemo)
 } catch {
     fatalError("Snowdrift couldn't start the GPU: \(error)")
@@ -137,6 +147,7 @@ if let p = options.busyAt { controller.busyThreshold = p }
 if let s = options.santa { controller.sendSanta(after: s) }
 if let s = options.santaEvery { controller.sendSanta(every: s) }
 controller.snowmanDemo = options.snowmanDemo
+controller.snowballDemo = options.snowballDemo
 controller.testSurprises(cycle: options.surpriseCycle, autoOpen: options.autoOpen, only: options.surprise)
 controller.snapshotDir = options.snapshots
 

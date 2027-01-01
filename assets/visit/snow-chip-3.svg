@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <defs><linearGradient id="snow" x1="0" y1="0" x2=".7" y2="1">
+    <stop stop-color="#FFFFFF"/><stop offset=".65" stop-color="#F5F8FD"/><stop offset="1" stop-color="#DCE7F5"/>
+  </linearGradient></defs>
+  <path d="M9 26 Q7 18 16 17 Q17 6 26 14 Q36 8 38 20 Q45 31 33 32 Q27 42 20 33 Q11 36 9 26Z" fill="url(#snow)" stroke="#DCE7F5" stroke-width=".7"/>
+</svg>

@@ -8,7 +8,7 @@ Snow falls across your desktop and piles up on windows, the Dock or the taskbar.
 
 ## New in [1.3.0 for macOS](docs/macos-1.3-release-notes.md)
 
-Choose **❄ → Open Snowdrift…** to try [weather presets](#weather-presets-macos), let [Natural snowfall](#natural-snowfall-macos) drift into a clear spell, or browse your gift collection. Snowmen follow your pointer and wave. [Smart Battery Saver](#smart-battery-saver-macos) slows the snow automatically when you unplug.
+Choose **❄ → Open Snowdrift…** to try [weather presets](#weather-presets-macos), let [Natural snowfall](#natural-snowfall-macos) drift into a clear spell, or browse your gift collection. Snowmen follow your pointer and wave. Snowball fights have a fuller splash, a smooth slide and small fragments that melt separately. [Smart Battery Saver](#smart-battery-saver-macos) slows the snow automatically when you unplug.
 
 | Home · Winter Evening | Santa & Gifts · sample collection |
 |---|---|
@@ -59,7 +59,7 @@ See the [original plan](docs/Snowdrift-Starter-Sheet.pdf), [macOS 1.3 checks](do
 - **Dock without permissions.** The Dock's platter is computed the way the Dock lays itself out: icon size and items give its natural width (59 pt per icon at size 55), and when that doesn't fit the screen minus 40 pt per side it shrinks to fit. Checked against four measured Docks on two displays (within 1 pt); it follows the Dock as apps launch, quit, or get pinned.
 - **A plow that only touches what it touches.** The cursor is a 10 pt circle following its real path; snow it passes through gathers into a gentle rounded hill that travels with it as its own layer (no eating or leaving bits of the snow under it). A full hill takes no more snow, and stops whole against a screen edge.
 - **Prediction.** Window positions are extrapolated to the moment the frame reaches the screen, so snow doesn't trail a dragged window.
-- **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation at full Retina sharpness (the snow draws at 1x) in a full-screen window that exists only while something moves; a resting gift lives in its own small window, and layers are only touched when the picture changed (it wiggles every ~5 s). Profiled, a whole visit costs about 0.3% of one core (0.6% for the wishing star, the busiest moment), and a resting gift or snowman nothing measurable. The art is one 1024×1000 sprite sheet, decoded when a visit starts and freed when it ends (memory goes back to idle): the team, the parachute, gifts in four shapes (classic, big square, 2:1, 3:1) and six wrappings (ruby, frost, candy cane, starry night, kraft, pine), and the surprises. Long gifts hang at a slant and land flat. The blizzard's extra flakes are stateless GPU particles like the rest and exist only while it lasts. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
+- **Santa costs nothing between visits.** He comes every 20–45 minutes; in between, the visit is one time check per frame. His sprites are drawn by Core Animation at full Retina sharpness (the snow draws at 1x) in a full-screen window that exists only while something moves; a resting gift lives in its own small window, and layers are only touched when the picture changed (it wiggles every ~5 s). Profiled, a whole visit costs about 0.3% of one core (0.6% for the wishing star, the busiest moment), and a resting gift or snowman nothing measurable. The Mac art is one 1024×1400 sprite sheet, decoded when a visit starts and freed when it ends (memory goes back to idle): the team, the parachute, gifts in four shapes (classic, big square, 2:1, 3:1) and six wrappings (ruby, frost, candy cane, starry night, kraft, pine), and the surprises. Long gifts hang at a slant and land flat. The blizzard's extra flakes are stateless GPU particles like the rest and exist only while it lasts. Ropes are springs (each sags the way a rope of its length would at the current distance, through a lightly damped spring), and each reindeer gallops at its own rate, so the team never moves in lockstep.
 - **Per-display frame pacing (macOS).** Each screen follows its own refresh rate. At the default 60 fps, a 120 Hz screen draws every other refresh. A 75 Hz screen draws on four out of five refreshes, averaging 60 fps. Changing just the refresh rate keeps the existing piles.
 - **Zero cost when nobody's looking.** Drawing and window polling stop entirely while snow is off, the screen is locked, the screensaver runs or the displays sleep. Low Power Mode caps drawing at 30 fps, including during Space switches.
 - **Each window's own corner, measured once.** Apps round their windows differently (Finder about 16 pt, Telegram about 29 pt) and macOS reports none of it: the window server keeps every window as a plain rectangle. With Precise Corners on, the first time a window shows up its top-left 40×40 pt are captured once (that window alone, without its shadow) and the transparency gives the curve; it's kept until the window closes. Snow covers the first two-thirds of the curve and tucks just behind its own window, while staying in that window's place among the others.
@@ -118,6 +118,8 @@ cd macos && swift run -c release Snowdrift
 | `--log` | print why snow leaves a window (tracking, slab breaking, sliding) |
 | `--santa S` | send Santa S seconds after start |
 | `--snowman-demo` | start with a snowman on the Dock or screen edge; gifts opened during this test run don't count toward the collection |
+| `--snowball-demo` | start a snowball throw immediately without changing the gift collection |
+| `--snowball-study FILE` | export a repeatable native animation and its atlas as JSON for offline review; add `--reduce-motion` to compare that mode |
 | `--natural-demo` | speed up one weather cycle (heavier, thinning, clear and snowing again) without saving the switch or counting test gifts |
 | `--santa-every S` | a visit every S seconds, for testing |
 | `--surprise NAME` / `--surprise-cycle` | every gift brings that surprise (snowman, blizzard, snowball, wish, cane) / each in turn, for testing |
@@ -226,6 +228,7 @@ macOS files, under `macos/Sources/Snowdrift/` unless noted:
 | `SnowmanMotion.swift` | pointer tracking, blinks, greeting waves and throwing poses |
 | `VisitView.swift`, `VisitAtlas.swift` | draws the visit with Core Animation; the sprite sheet (generated) |
 | `SelfTest.swift` | `--selftest` |
+| `SnowballStudy.swift` | offline export of the real snowball animation for review |
 | `macos/scripts/build-app.sh` | universal `.app`, signing, release zip |
 | `macos/scripts/make-icon.swift` | draws `macos/Resources/AppIcon.icns` |
 | `assets/visit/` | Santa's art: SVG sources, `make.py` (reindeer frames, gift colours), `make-atlas.swift` (the sprite sheet for both apps) |

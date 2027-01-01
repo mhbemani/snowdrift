@@ -68,6 +68,7 @@ final class Controller: NSObject {
     var snapshotDir: String?
     private var lastSnapshot: CFTimeInterval = 0
     var snowmanDemo = false
+    var snowballDemo = false
 
     /// Keep the snow out of screen shares and recordings (on by default).
     private var hideFromSharing: Bool {
@@ -456,6 +457,10 @@ final class Controller: NSObject {
         if snowmanDemo {
             visit.demoSnowman(in: snowpack, now: now)
             snowmanDemo = false
+        }
+        if snowballDemo {
+            visit.demoSnowball(in: snowpack, now: now)
+            snowballDemo = false
         }
         guard visit.needsFrame(at: now) else { return }
         let previousAction = appWindow == nil ? nil : santaAction

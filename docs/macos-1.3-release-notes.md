@@ -16,6 +16,9 @@ to the menu bar. If you've hidden the ❄ icon, opening the app again brings the
   flakes finish falling before a clear spell, and the first returning flakes enter from the top.
 - **Living snowmen.** Snowmen blink, look towards the pointer and wave when you approach.
   With Reduce Motion enabled they stay still until you push them over.
+- **Snowball fights.** A fuller splash with a soft snow-coloured edge eases into its slide.
+  Smaller splashes melt independently, leaving short, irregular frost marks. Fixed geometry
+  is prepared once and stationary sprites reuse their drawing state.
 - **Santa & Gifts.** Set how often Santa visits, see your illustrated collection and keep
   your earlier finds. You can send Santa manually even with automatic visits off.
 - **Smart Battery Saver.** Snowdrift draws at up to 30 fps on battery, or 20 fps at 20%
@@ -46,4 +49,4 @@ and Screen Recording to measure window corners remain optional under **Accuracy*
 
 Snowdrift 1.3.0 is licensed under [GNU GPL version 3 only](https://github.com/mhbemani/snowdrift/blob/v1.3.0/LICENSE). The [previous MIT permissions](https://github.com/mhbemani/snowdrift/blob/v1.3.0/NOTICE) still apply to previously published MIT code.
 
-SHA-256 for `Snowdrift-1.3.0.zip`: `0e9667c46b9d6cd14d94d3a9322382bef64c7895518789da95f3d64257dd4fec`
+SHA-256 for `Snowdrift-1.3.0.zip`: `958c42a64db072ca55b9ba06a46e9d76ed154ff52b1f40376b085c47d2c577a4`

@@ -20,17 +20,22 @@ extension VisitAtlas {
 @MainActor
 final class VisitView {
     /// The sprite sheet, cut up (by Visit.Art), and the deer frames darkened for the far reindeer.
-    /// Decoded when a visit starts and dropped when it ends: ~3.4 MB that otherwise sits idle for the
+    /// Decoded when a visit starts and dropped when it ends, so the atlas does not sit idle for the
     /// 20–45 minutes between visits.
     private var images: [CGImage] = []
     private var shaded: [CGImage] = []
     private var panels: [Int: (panel: NSPanel, root: CALayer)] = [:]
-    private var spriteLayers: [Int: [CALayer]] = [:]
+    private final class SpriteLayer: CALayer {
+        var drawn: Visit.Sprite?
+        var drawnOrigin = CGPoint.zero
+        var drawnZ = -1
+    }
+    private var spriteLayers: [Int: [SpriteLayer]] = [:]
     private var ropeLayers: [Int: [CAShapeLayer]] = [:]
     private var shadeLayers: [Int: CALayer] = [:]          // the wishing star's darkened sky
     private var captionLayers: [Int: CATextLayer] = [:]
     private var buttons: [Int: GiftPanel] = [:]
-    private struct GiftPanel { let panel: NSPanel; var frame: CGRect; let root: CALayer; var layers: [CALayer] = [] }
+    private struct GiftPanel { let panel: NSPanel; var frame: CGRect; let root: CALayer; var layers: [SpriteLayer] = [] }
     private var items: [Visit.Item] = []
     private var drawn: [Visit.Item] = []          // what the layers show now
     private let visit: Visit
@@ -155,21 +160,33 @@ final class VisitView {
         for p in panels.values where p.panel.level != level { p.panel.level = level }
     }
 
-    private func apply(_ s: Visit.Sprite, to layer: CALayer, origin o: CGPoint, z: Int) {
-        let img = s.shade < 1 && (1...3).contains(s.art) ? shaded[s.art - 1] : images[s.art]
-        if layer.contents == nil || (layer.contents as! CGImage) !== img { layer.contents = img }
-        layer.bounds = CGRect(x: 0, y: 0, width: CGFloat(abs(s.w)), height: CGFloat(s.h))
-        layer.position = CGPoint(x: CGFloat(s.x) - o.x, y: CGFloat(s.y) - o.y)
-        var t = CATransform3DMakeRotation(CGFloat(s.angle), 0, 0, 1)
-        if s.w < 0 { t = CATransform3DScale(t, -1, 1, 1) }
-        layer.transform = t
-        layer.opacity = s.alpha
-        layer.zPosition = CGFloat(z)
-        layer.isHidden = false
+    private func apply(_ s: Visit.Sprite, to layer: SpriteLayer, origin o: CGPoint, z: Int) {
+        let old = layer.drawn
+        // A moving main splat must not rewrite the stationary fragments' layer properties.
+        if old != s || layer.drawnOrigin != o || layer.drawnZ != z {
+            if old?.art != s.art || old?.shade != s.shade {
+                layer.contents = s.shade < 1 && (1...3).contains(s.art) ? shaded[s.art - 1] : images[s.art]
+            }
+            if old?.w != s.w || old?.h != s.h {
+                layer.bounds = CGRect(x: 0, y: 0, width: CGFloat(abs(s.w)), height: CGFloat(s.h))
+            }
+            if old?.x != s.x || old?.y != s.y || layer.drawnOrigin != o {
+                layer.position = CGPoint(x: CGFloat(s.x) - o.x, y: CGFloat(s.y) - o.y)
+            }
+            if old?.angle != s.angle || old.map({ $0.w < 0 }) != (s.w < 0) {
+                var t = CATransform3DMakeRotation(CGFloat(s.angle), 0, 0, 1)
+                if s.w < 0 { t = CATransform3DScale(t, -1, 1, 1) }
+                layer.transform = t
+            }
+            if old?.alpha != s.alpha { layer.opacity = s.alpha }
+            if layer.drawnZ != z { layer.zPosition = CGFloat(z) }
+            layer.drawn = s; layer.drawnOrigin = o; layer.drawnZ = z
+        }
+        if layer.isHidden { layer.isHidden = false }
     }
 
-    private static func spriteLayer(in root: CALayer) -> CALayer {
-        let l = CALayer()
+    private static func spriteLayer(in root: CALayer) -> SpriteLayer {
+        let l = SpriteLayer()
         l.contentsGravity = .resize
         l.contentsScale = 2
         l.minificationFilter = .trilinear
@@ -199,7 +216,7 @@ final class VisitView {
         return root
     }
 
-    private func spriteLayer(_ si: Int, _ n: Int, _ root: CALayer) -> CALayer {
+    private func spriteLayer(_ si: Int, _ n: Int, _ root: CALayer) -> SpriteLayer {
         var list = spriteLayers[si, default: []]
         while list.count <= n { list.append(Self.spriteLayer(in: root)) }
         spriteLayers[si] = list

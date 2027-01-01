@@ -5,8 +5,8 @@ import simd
 /// window and the attract animation. A pure model in global points (y down); `VisitView` draws the
 /// items it lists. Windows ports this line for line (visit.rs).
 ///
-/// Cost: nothing between visits but one time comparison per frame. During a visit, a few dozen
-/// float operations per frame for ~10 sprites and 4 ropes.
+/// Nothing is rendered between visits. Sprite artwork is baked into the atlas; snowball geometry
+/// that does not depend on time is cached once per throw.
 @MainActor
 final class Visit {
     /// Atlas order (VisitAtlas.rects); the gifts follow, shape × wrapping (`giftArt`).
@@ -17,6 +17,9 @@ final class Visit {
         case looseBottom, looseMid, buttons, scarf, hat
         case eyes, eyesRound, carrot, carrotStub, carrotUp, carrotDown, hatRed, hatTop, scarfPine, scarfGold
         case twigFork, twigCrook, twigSprig, twigBud, twigSweep, gift
+        case slidingSnow = 65, meltDrop   // after 24 gifts and the wishing-star caption
+        case splashFlecks
+        case snowChip0, snowChip1, snowChip2, snowChip3, snowChip4
     }
     static let wrappings = 6                            // ruby, frost, candy cane, starry night, kraft, pine (make.py)
     static func giftArt(_ shape: Int, _ wrap: Int) -> Int { Art.gift.rawValue + shape * wrappings + wrap }
@@ -151,14 +154,63 @@ final class Visit {
     /// leaving a wet smear and drops off the bottom as a pile of snow. Timed by beats from `t0`.
     struct Throw {
         var t0: Double
-        var rect: CGRect                     // the screen (global)
         var base: SIMD2<Float>               // the snowman's feet
         var stand: (key: SurfaceKey, dx: Float)   // what he stands on (the Dock or the screen edge)
-        var hit: SIMD2<Float>                // where the splat lands on the glass
-        var splat: Int, spin: Float
+        let hit: SIMD2<Float>                // where the splat lands on the glass
+        let splat: Int, spin: Float
         var landed = false                   // the splat has reached the bottom (its snow is down)
         var stays = false                    // after the throw he's a regular snowman (in `snowmen`)
-        let look = SnowLook.roll()
+        var look = SnowLook.roll()
+        let glass: SnowballGlass
+
+        init(t0: Double, rect: CGRect, base: SIMD2<Float>, stand: (key: SurfaceKey, dx: Float),
+             hit: SIMD2<Float>, splat: Int, spin: Float) {
+            self.t0 = t0; self.base = base; self.stand = stand
+            self.hit = hit; self.splat = splat; self.spin = spin
+            glass = SnowballGlass(rect: rect, hit: hit, splat: splat, spin: spin)
+        }
+    }
+
+    /// Immutable geometry shared by all frames of one throw. No arrays are built while drawing.
+    struct SnowballGlass {
+        struct Chip { let sprite: Sprite; let offset: SIMD2<Float>; let delay, life, seep: Float }
+        struct Patch { let sprite: Sprite; let deposit, life: Float }
+        struct Powder { let direction: SIMD2<Float>; let angle, life, gain, size: Float }
+        let size, bottom, exitTime, endTime: Float
+        let chips: [Chip], patches: [Patch], powder: [Powder]
+
+        init(rect: CGRect, hit: SIMD2<Float>, splat: Int, spin: Float) {
+            let size = Float(rect.height) * 0.36, bottom = Float(rect.maxY)
+            self.size = size; self.bottom = bottom
+            let exit = sqrt(max(0, (bottom + size / 2 + 20 - hit.y) / 17))
+            exitTime = exit; endTime = max(exit + 1.3, 6)
+            let mirror: Float = splat == Art.splat1.rawValue ? -1 : 1
+            chips = Visit.splashChips.enumerated().map { i, chip in
+                let offset = rot(SIMD2(chip.x * mirror, chip.y) * size, spin)
+                return Chip(sprite: Sprite(art: Art.snowChip0.rawValue + i % 5,
+                                           x: hit.x + offset.x, y: hit.y + offset.y,
+                                           w: size * chip.z * mirror, h: size * chip.w,
+                                           angle: spin + sin(Float(i) * 2.1) * 0.7),
+                            offset: offset, delay: 0.1 + Float((i * 7) % 11) * 0.19,
+                            life: 1.5 + Float((i * 5) % 9) * 0.3, seep: Float(i % 3) * size * 0.012)
+            }
+            patches = (0..<15).compactMap { i in
+                let deposit = 0.25 + Float(i) * 0.36, distance = Visit.slide(deposit)
+                let y = hit.y + distance - size * 0.03
+                guard y < bottom else { return nil }
+                return Patch(sprite: Sprite(art: Art.smear.rawValue,
+                                            x: hit.x + 3 * sin(distance / 85) + size * 0.035 * sin(Float(i) * 2.4), y: y,
+                                            w: size * (0.2 + Float(i % 4) * 0.045),
+                                            h: size * (0.16 + Float((i * 3) % 5) * 0.035), angle: sin(Float(i) * 1.7) * 0.22),
+                             deposit: deposit, life: 1.1 + Float(i % 4) * 0.3)
+            }
+            powder = (0..<18).map { i in
+                let angle = Float(i) * 2.399963 + spin * 3
+                return Powder(direction: SIMD2(cos(angle), sin(angle)), angle: angle,
+                              life: 0.42 + Float(i % 5) * 0.085, gain: 0.22 + Float(i % 4) * 0.045,
+                              size: size * (0.018 + Float(i % 3) * 0.009))
+            }
+        }
     }
     nonisolated static let throwBeats = (popIn: 0.5, release: 1.3, impact: 2.0, stay: 2.8, slide: 5.0)
 
@@ -353,6 +405,23 @@ final class Visit {
         let p = SIMD2(x, sp.snowTop(s.key, x: x) ?? Float(s.y))
         snowmen.append(Snowman(id: nextID, state: .standing(s.key, dx: dx), p: p, born: now, nextWave: now + 1.5))
         nextID += 1
+    }
+
+    /// A repeatable art review, without a delivery or a collection write.
+    func demoSnowball(in sp: Snowpack, now: Double) {
+        guard let screen = sp.screens.first else { return }
+        let r = screen.frame
+        let s = sp.surfaces.first { $0.key == .dock } ?? sp.screenBottom(0)
+        let x = Float(s.x) + Float(s.width) * 0.37
+        let base = SIMD2(x, sp.snowTop(s.key, x: x) ?? Float(s.y))
+        var pitch = Throw(t0: now, rect: r, base: base, stand: (s.key, x - Float(s.x)),
+                          hit: SIMD2(Float(r.minX + r.width * 0.53), Float(r.minY + r.height * 0.32)),
+                          splat: Art.splat0.rawValue, spin: -0.09)
+        pitch.look = SnowLook(body: Self.snowUnit, head: Self.snowUnit, turn: 0.3, tilt: -0.025, eyeY: -1, spacing: 1,
+                              eyes: .eyes, nose: .carrot, scarf: .scarf, hat: nil, buttons: false,
+                              back: Twig(art: .twigSprig, length: 0.94, angle: -0.4),
+                              front: Twig(art: .twigFork, length: 1, angle: -0.2))
+        pitches.append(pitch)
     }
 
     var isActive: Bool { flight != nil || !gifts.isEmpty || !sparks.isEmpty || !snowmen.isEmpty || !pieces.isEmpty || blizzardAt != nil
@@ -747,7 +816,7 @@ final class Visit {
 
     /// How far a splat has slid down the glass at time t since impact: it clings, then slides, slowly
     /// at first (wet snow letting go) and faster as it goes.
-    private static func slide(_ t: Float) -> Float { t < 0 ? 0 : 0.5 * 34 * t * t }
+    nonisolated private static func slide(_ t: Float) -> Float { t < 0 ? 0 : 0.5 * 34 * t * t }
 
     private func stepThrows(_ dt: Float, _ sp: Snowpack) {
         var i = 0
@@ -759,39 +828,133 @@ final class Visit {
                 nextID += 1
             }
             let t = Float(now - th.t0) - Float(Self.throwBeats.slide)
-            let size = Float(th.rect.height) * 0.36
+            let size = th.glass.size
             let y = th.hit.y + Self.slide(t)
-            if !th.landed, y + size * 0.3 > Float(th.rect.maxY) {           // reaches the bottom: its snow piles up there
+            if !th.landed, y + size * 0.3 > th.glass.bottom {               // reaches the bottom: its snow piles up there
                 th.landed = true
-                for k in 0..<3 { sp.burst(x: th.hit.x + Float(k - 1) * size * 0.18, y: Float(th.rect.maxY) - 4, mass: 260, speed: 0.35) }
+                for k in 0..<3 { sp.burst(x: th.hit.x + Float(k - 1) * size * 0.18, y: th.glass.bottom - 4, mass: 260, speed: 0.35) }
             }
-            if y - size / 2 > Float(th.rect.maxY) + 20 { pitches.remove(at: i); continue }
+            if t > th.glass.endTime { pitches.remove(at: i); continue } // let residue and small chips melt completely
             pitches[i] = th
             i += 1
+        }
+    }
+
+    // Unequal Cartesian clusters, not samples of a ring. Offsets and sizes are in splat units.
+    nonisolated private static let splashChips: [SIMD4<Float>] = [
+        SIMD4(-0.37, -0.15, 0.054, 0.033),
+        SIMD4(-0.415, -0.19, 0.018, 0.014),
+        SIMD4(-0.31, -0.07, 0.022, 0.032),
+        SIMD4(-0.22, -0.34, 0.029, 0.046),
+        SIMD4(-0.18, -0.37, 0.012, 0.018),
+        SIMD4(-0.035, -0.41, 0.046, 0.03),
+        SIMD4(0.15, -0.29, 0.015, 0.012),
+        SIMD4(0.38, -0.18, 0.066, 0.028),
+        SIMD4(0.43, -0.2, 0.016, 0.018),
+        SIMD4(0.3, -0.11, 0.023, 0.014),
+        SIMD4(0.37, 0.06, 0.033, 0.055),
+        SIMD4(0.25, 0.25, 0.039, 0.021),
+        SIMD4(0.11, 0.34, 0.02, 0.045),
+        SIMD4(-0.16, 0.33, 0.018, 0.019),
+        SIMD4(-0.23, 0.26, 0.056, 0.034),
+        SIMD4(-0.36, 0.17, 0.024, 0.016),
+        SIMD4(-0.39, 0.21, 0.017, 0.03),
+        SIMD4(-0.22, 0.08, 0.016, 0.012),
+    ]
+
+    private func appendSplashChips(_ th: Throw, age: Float, sinceSlide since: Float, into out: inout [Item]) {
+        guard since < 6 else { return }
+        let expansion: Float = reduceMotion || age >= 1 ? 1 : 1 - 0.2 * exp(-22 * age)
+        if expansion == 1 && since <= 0.1 {
+            for chip in th.glass.chips { out.append(.sprite(chip.sprite)) }
+            return
+        }
+        for chip in th.glass.chips {
+            let elapsed = since - chip.delay
+            guard elapsed < chip.life else { continue }
+            var sprite = chip.sprite
+            if expansion != 1 {
+                sprite.x = th.hit.x + chip.offset.x * expansion
+                sprite.y = th.hit.y + chip.offset.y * expansion
+            }
+            // The clinging fragment is a cached sprite until its own melt starts.
+            if elapsed > 0 {
+                let q = elapsed / chip.life
+                let melt = q * q * (3 - 2 * q)
+                guard melt < 1 else { continue }
+                let shrink = 1 - 0.92 * melt
+                sprite.w *= shrink; sprite.h *= shrink
+                sprite.y += chip.seep * melt * melt
+                sprite.alpha = pow(1 - melt, 1.3)
+            }
+            out.append(.sprite(sprite))
         }
     }
 
     private func throwItems(into out: inout [Item]) {
         for th in pitches {
             let t = Float(now - th.t0), b = Self.throwBeats
-            let size = Float(th.rect.height) * 0.36
-            // The splat and the smear it leaves, under everything else.
+            let size = th.glass.size
+            // Snow on glass: crush, settle, sag, then a heavy lower lip slips away.
+            // Time-based geometry stays consistent at low and high refresh rates.
             if t >= Float(b.impact) {
                 let k = t - Float(b.impact)
-                let pop: Float = k < 0.1 ? 0.6 + 4.8 * k : (k < 0.22 ? 1.08 - (k - 0.1) * 0.66 : 1)
-                let d = Self.slide(t - Float(b.slide))
-                let y = th.hit.y + d
-                let room: Float = Float(th.rect.maxY) + size * 0.2 - y
-                let fade: Float = max(0, min(1, room / (size * 0.5)))
-                if d > 4 {
-                    let since: Float = t - Float(b.slide)
-                    let smearAlpha: Float = 0.7 * max(0, 1 - since / 9)
-                    out.append(.sprite(Sprite(art: Art.smear.rawValue, x: th.hit.x, y: th.hit.y + d / 2, w: size * 0.5, h: d + size * 0.25,
-                                              alpha: smearAlpha * fade)))
+                let since = t - Float(b.slide)
+                func ease(_ value: Float) -> Float {
+                    let v = min(1, max(0, value))
+                    return v * v * (3 - 2 * v)
                 }
-                let stretch = 1 + min(0.16, d / 900)
-                out.append(.sprite(Sprite(art: th.splat, x: th.hit.x + 2.5 * sin(d / 40), y: y, w: size * pop, h: size * pop * stretch,
-                                          angle: th.spin, alpha: fade)))
+                // One drawing all the way down: soften and stretch before it releases.
+                let slip = ease((since + 0.8) / 2.4)
+                let d = Self.slide(since)
+                let y = th.hit.y + d
+                let room: Float = th.glass.bottom + size * 0.2 - y
+                let fade: Float = max(0, min(1, room / (size * 0.5)))
+                let glassFade: Float = since <= th.glass.exitTime ? 1 : 1 - ease((since - th.glass.exitTime) / 1.3)
+                // Positions, sizes, rotations and lifetimes were fixed when the throw began.
+                if since > 0.25 && glassFade > 0 {
+                    for patch in th.glass.patches {
+                        let age = since - patch.deposit
+                        guard age > 0, age - 0.3 < patch.life else { continue }
+                        var sprite = patch.sprite
+                        sprite.alpha = ease(age / 0.3) * (1 - ease((age - 0.3) / patch.life)) * 0.7 * glassFade
+                        out.append(.sprite(sprite))
+                    }
+                }
+                // Melt beads break free before the packed snow loses its grip.
+                if k > 1.2 && glassFade > 0 {
+                    for i in 0..<3 {
+                        let age = k - 1.2 - Float(i) * 0.36
+                        guard age > 0 else { continue }
+                        let dx = Float(i - 1) * size * 0.19
+                        let dropY = th.hit.y + size * 0.24 + 12 * age + 13 * age * age
+                        guard dropY < th.glass.bottom else { continue }
+                        out.append(.sprite(Sprite(art: Art.meltDrop.rawValue, x: th.hit.x + dx, y: dropY, w: size * 0.035,
+                                                  h: size * (0.065 + min(0.025, age * 0.006)), alpha: min(1, age * 5) * glassFade * 0.7)))
+                    }
+                }
+                if fade > 0 {
+                    let drift: Float = d == 0 ? 0 : 3 * sin(d / 85) * slip
+                    let spread: Float = reduceMotion || k >= 2 ? 1 : 1 - 0.48 * exp(-18 * k) + 0.12 * sin(25 * k) * exp(-9 * k)
+                    let sag = ease((k - 0.4) / 2.6)
+                    let width = size * spread * (1 - 0.065 * slip)
+                    let height = size * (0.94 + 0.06 * spread + 0.03 * sag + 0.16 * slip)
+                    out.append(.sprite(Sprite(art: th.splat, x: th.hit.x + drift, y: y, w: width, h: height,
+                                              angle: th.spin * (1 - slip * 0.6), alpha: fade)))
+                }
+                appendSplashChips(th, age: k, sinceSlide: since, into: &out)
+                // The impact puff only exists for 0.76 s; its flight directions are cached.
+                if !reduceMotion && k < 0.76 {
+                    let expansion = 1 - exp(-5 * k), gravity = size * 0.35 * k * k
+                    for powder in th.glass.powder {
+                        guard k < powder.life else { continue }
+                        let radius = size * (0.18 + powder.gain * expansion)
+                        let p = th.hit + SIMD2(powder.direction.x * radius, powder.direction.y * radius * 0.78 + gravity)
+                        let s = powder.size * (1 - 0.35 * k / powder.life)
+                        out.append(.sprite(Sprite(art: Art.looseMid.rawValue, x: p.x, y: p.y, w: s, h: s * 0.8,
+                                                  angle: powder.angle + k * 2, alpha: 1 - ease(k / powder.life))))
+                    }
+                }
             }
             // The thrower: pops up, winds up, throws; then he stays as a regular snowman (`snowmen`).
             if !th.stays {

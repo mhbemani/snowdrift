@@ -15,6 +15,9 @@ let names = ["sleigh", "reindeer-0", "reindeer-1", "reindeer-2", "parachute", "s
              "snow-twig-fork", "snow-twig-crook", "snow-twig-sprig", "snow-twig-bud", "snow-twig-sweep"]
     + (0..<4).flatMap { s in (0..<6).map { "gift-\(s)-\($0)" } }      // shape × wrapping
     + ["caption"]                     // "Make a wish", drawn here (Windows has no rounded font to draw it with)
+    + ["sliding-snow", "melt-drop"]   // append to keep gift and caption indices stable
+    + ["splash-flecks"]               // snow islands left at the impact, separate from the sliding mass
+    + (0..<5).map { "snow-chip-\($0)" } // individual shrinking splash fragments
 let pad = 2, atlasW = 1024
 
 struct Entry { let name: String; let image: NSImage; let w: Int; let h: Int; var x = 0, y = 0 }

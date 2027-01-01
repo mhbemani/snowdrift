@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <defs><linearGradient id="snow" x1="0" y1="0" x2=".7" y2="1">
+    <stop stop-color="#FFFFFF"/><stop offset=".65" stop-color="#F5F8FD"/><stop offset="1" stop-color="#DCE7F5"/>
+  </linearGradient></defs>
+  <path d="M37.64 18.70 Q38.65 24.00 38.35 29.89 Q38.05 35.79 32.58 38.74 Q27.12 41.69 22.55 38.05 Q17.99 34.41 15.18 31.32 Q12.37 28.23 11.07 23.53 Q9.77 18.82 13.67 15.85 Q17.58 12.88 22.29 9.95 Q27.00 7.01 31.81 10.21 Q36.63 13.40 37.64 18.70 Z" fill="url(#snow)" stroke="#DCE7F5" stroke-width=".7"/>
+</svg>

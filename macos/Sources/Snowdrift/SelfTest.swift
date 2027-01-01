@@ -662,6 +662,42 @@ func selfTest(_ snowpack: Snowpack) -> [String] {
             sample(3)
             sample(3.1)
             if visit.resting.count != 1 || visit.snowmen.first?.p.y != 480 { fail.append("gifts: \(surprise) lost its footing") }
+            if surprise == .snowball {
+                let glass: Set<Int> = [Visit.Art.splat0, .splat1, .smear, .slidingSnow, .meltDrop, .splashFlecks, .snowChip0, .snowChip1, .snowChip2, .snowChip3, .snowChip4].reduce(into: []) { $0.insert($1.rawValue) }
+                func body() -> Visit.Sprite? {
+                    items.compactMap { if case .sprite(let s) = $0, s.art == Visit.Art.splat0.rawValue || s.art == Visit.Art.splat1.rawValue { return s }; return nil }.first
+                }
+                func chips() -> [Visit.Sprite] {
+                    items.compactMap { if case .sprite(let s) = $0, (Visit.Art.snowChip0.rawValue...Visit.Art.snowChip4.rawValue).contains(s.art) { return s }; return nil }
+                }
+                let clinging = chips()
+                sample(4.99)
+                if clinging.count != 18 || chips() != clinging {
+                    fail.append("snowball: stationary splashes changed before melting")
+                }
+                let beforeRelease = body()
+                sample(5.01)
+                if let a = beforeRelease, let b = body() {
+                    if a.art != b.art || b.alpha != 1 || abs(a.h - b.h) > 1 { fail.append("snowball: sudden shape change at release") }
+                } else { fail.append("snowball: missing shape at release") }
+                sample(5.8)
+                let flecks = chips()
+                let sliding = body()
+                if sliding == nil || flecks.count < 2 || Set(flecks.map(\.alpha)).count < 2 || !items.contains(where: { if case .sprite(let s) = $0 { return s.art == Visit.Art.smear.rawValue }; return false }) {
+                    fail.append("snowball: missing sliding payload or glass trail")
+                }
+                sample(6.8)
+                if chips().reduce(Float(0), { $0 + abs($1.w) }) >= flecks.reduce(Float(0), { $0 + abs($1.w) }) {
+                    fail.append("snowball: scattered splashes did not shrink independently")
+                }
+                if let first = sliding, !items.contains(where: { if case .sprite(let s) = $0 { return s.art == first.art && s.y > first.y }; return false }) {
+                    fail.append("snowball: sliding snow did not fall")
+                }
+                sample(20)
+                if items.contains(where: { if case .sprite(let s) = $0 { return glass.contains(s.art) }; return false }) {
+                    fail.append("snowball: glass did not clear after the slide")
+                }
+            }
         case .blizzard:
             sample(3)
             if visit.blizzard != 1 { fail.append("gifts: no blizzard") }
