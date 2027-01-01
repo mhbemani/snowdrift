@@ -1,0 +1,39 @@
+{
+  "archive": "Snowdrift-1.3.0.zip",
+  "sha256": "958c42a64db072ca55b9ba06a46e9d76ed154ff52b1f40376b085c47d2c577a4",
+  "size": 2664566,
+  "checks": [
+    "extract",
+    "signature",
+    "designated-requirement",
+    "architectures",
+    "load-commands",
+    "arm64-selftest",
+    "arm64-pile-test",
+    "arm64-snowball",
+    "x86_64-selftest",
+    "x86_64-pile-test",
+    "x86_64-snowball",
+    "reduced-snowball",
+    "previous-draft-extract",
+    "previous-public-extract",
+    "bundle metadata",
+    "license resources",
+    "previous assets verified"
+  ],
+  "bundle": {
+    "CFBundleName": "Snowdrift",
+    "CFBundleDisplayName": "Snowdrift",
+    "CFBundleIdentifier": "com.mhbemani.snowdrift",
+    "CFBundleExecutable": "Snowdrift",
+    "CFBundleIconFile": "AppIcon",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": "1.3.0",
+    "CFBundleVersion": "1.3.0",
+    "LSMinimumSystemVersion": "14.0",
+    "LSUIElement": true,
+    "NSHighResolutionCapable": true,
+    "NSHumanReadableCopyright": "© 2026 mhbemani"
+  },
+  "executable_sha256": "8ade7f052f2ff8e90784c369a0503281026c10806e6888bd5c29e267585bcd10"
+}

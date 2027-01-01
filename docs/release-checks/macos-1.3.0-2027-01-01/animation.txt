@@ -1,0 +1,1 @@
+781 frames for each arm64, x86_64 and reduced-motion export match the approved effect within 0.002 point; atlas and rects exact; finite geometry and valid opacity. All release Mac sources match the development implementation.

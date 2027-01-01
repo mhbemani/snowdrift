@@ -23,7 +23,47 @@ macOS 14. Both slices passed `--selftest` and the offscreen Metal `--pile-test`
 source. All 781 exported snowball frames from each slice, plus reduced motion,
 match the approved effect exactly at the capture precision.
 
-Live desktop, upgrade and GitHub verification results follow after completion.
+The same extracted package was copied, assigned disposable bundle identifiers
+and re-signed for live tests so the owner's settings and gifts were isolated.
+On this M2, one 1920 × 1080 display at 75 Hz, external power and Medium/Breeze:
+
+| Workload | Completed fps | CPU (% of one core) | Metal time | Footprint / peak MiB |
+|---|---:|---:|---:|---:|
+| Snow only · 30 s | 59.99 | 6.02% | 1.44% | 37.2 / 37.3 |
+| Snowball demo · 16 s, after 3 s warm-up | 60.00 | 7.05% | 1.43% | 44.7 / 50.6 |
+| Home open · 30 s | 59.82 | 7.63% | 1.47% | 64.1 / 69.5 |
+| Rapid accumulation, one manual snowman · 120 s | 60.40 | 8.43% | 2.45% | 38.4 / 51.8 |
+| Rapid accumulation, all five surprises twice · 120 s | 59.97 | 19.23% | 2.53% | 49.8 / 55.6 |
+
+These are live samples, not a matched before/after benchmark. Desktop activity
+and system load varied, including pointer interaction during the full cycle.
+The first 120-second run kept automatic visits disabled and opened only one
+manual snowman; it did not cover all surprises. A separate corrected fixture
+with automatic visits enabled opened ten gifts, covering all five twice.
+Collection counts remained unchanged in both test profiles. The pointer was
+visible after quitting the full cycle, including its last active cane.
+Ordinary snowfall still exceeds the original 3% CPU goal; the isolated snowball
+calculation savings in the design report do not imply the same whole-app saving.
+
+- All seven native settings panes rendered, including About showing 1.3.0.
+- Direct upgrade from the verified public 1.2.2 ZIP passed with one disposable
+  identifier shared by the old and new copies. Three wishes and two retired
+  Encores (five gifts) became six after an old-version delivery, then seven after
+  a new-version delivery. Two restarts retained seven, the two Encores, no canes,
+  Heavy snow, Calm wind, visits off, sharing protection off and busy warnings off.
+- Captured and inspected the actual Core Animation layer tree during the new
+  splash and slide, with sample windows drawn as plain boxes. These captures are
+  excluded from performance measurements.
+- [GitHub CI for the application change](https://github.com/mhbemani/snowdrift/actions/runs/53181000613)
+  passed the macOS release build and self-test. Its unchanged Windows source
+  also passed CI. Subsequent release preparation only changes documentation.
+- [Package metadata and hashes](release-checks/macos-1.3.0-2027-01-01/package.json),
+  [benchmark output](release-checks/macos-1.3.0-2027-01-01/benchmarks.txt),
+  [upgrade result](release-checks/macos-1.3.0-2027-01-01/upgrade.json) and
+  [surprise cycle](release-checks/macos-1.3.0-2027-01-01/surprise-cycle.json)
+  preserve the exact result. The final public asset, source tag and live update
+  check are verified after publication.
+
 Rosetta does not cover physical Intel graphics; mixed physical displays, actual
 battery/sleep transitions and permission/login flows remain the hardware checks
 listed at the end of this report. The app remains ad-hoc signed and not notarized.

@@ -1,0 +1,49 @@
+snow-only:
+bench: Apple M2, requested 60 fps, Medium snow, Breeze wind; warming up 3 s
+bench: External power · 60 fps target; Smart Battery Saver on
+bench: screen 0: 1920×1080 pt, 75 Hz, target 60 fps, driver 75 Hz
+bench: screen 0: 1812 frames in 30.20 s (59.99 fps)
+bench: CPU 6.02% of one core; Metal 1.44%; footprint 37.2 MiB (peak 37.3)
+bench: 60.9 million instructions/s
+bench: estimated process power 9.5 mW
+bench: mean wall time per tick: snow 27.5 µs, visits 1.6 µs; 3 surfaces
+
+snowball:
+bench: Apple M2, requested 60 fps, Medium snow, Breeze wind; warming up 3 s
+bench: External power · 60 fps target; Smart Battery Saver on
+bench: screen 0: 1920×1080 pt, 75 Hz, target 60 fps, driver 75 Hz
+bench: screen 0: 960 frames in 16.00 s (60.00 fps)
+bench: CPU 7.05% of one core; Metal 1.43%; footprint 44.7 MiB (peak 50.6)
+bench: 80.7 million instructions/s
+bench: estimated process power 12.5 mW
+bench: mean wall time per tick: snow 29.6 µs, visits 194.7 µs; 3 surfaces
+
+home-preview:
+bench: Apple M2, requested 60 fps, Medium snow, Breeze wind; warming up 3 s
+bench: External power · 60 fps target; Smart Battery Saver on
+bench: screen 0: 1920×1080 pt, 75 Hz, target 60 fps, driver 75 Hz
+bench: screen 0: 1801 frames in 30.11 s (59.82 fps)
+bench: CPU 7.63% of one core; Metal 1.47%; footprint 64.1 MiB (peak 69.5)
+bench: 87.2 million instructions/s
+bench: estimated process power 15.8 mW
+bench: mean wall time per tick: snow 30.8 µs, visits 1.6 µs; 3 surfaces
+
+rapid accumulation with one manual snowman:
+bench: Apple M2, requested 60 fps, Medium snow, Breeze wind; warming up 3 s
+bench: External power · 60 fps target; Smart Battery Saver on
+bench: screen 0: 1920×1080 pt, 75 Hz, target 60 fps, driver 75 Hz
+bench: screen 0: 7250 frames in 120.04 s (60.40 fps)
+bench: CPU 8.43% of one core; Metal 2.45%; footprint 38.4 MiB (peak 51.8)
+bench: 90.6 million instructions/s
+bench: estimated process power 9.9 mW
+bench: mean wall time per tick: snow 137.4 µs, visits 71.9 µs; 5 surfaces
+
+all-five-surprise cycle (10 gifts):
+bench: Apple M2, requested 60 fps, Medium snow, Breeze wind; warming up 3 s
+bench: External power · 60 fps target; Smart Battery Saver on
+bench: screen 0: 1920×1080 pt, 75 Hz, target 60 fps, driver 75 Hz
+bench: screen 0: 7204 frames in 120.14 s (59.97 fps)
+bench: CPU 19.23% of one core; Metal 2.53%; footprint 49.8 MiB (peak 55.6)
+bench: 251.3 million instructions/s
+bench: estimated process power 21.1 mW
+bench: mean wall time per tick: snow 903.6 µs, visits 798.0 µs; 4 surfaces

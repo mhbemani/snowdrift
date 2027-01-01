@@ -1,6 +1,6 @@
 # Snowdrift · building, testing and releasing
 
-[Current handoff](README.md) · [Mac package tests](macos-1.3.md#repeat-locally) · [Windows final checks](windows-phase-4.md#final-checks-for-130)
+[Current handoff](README.md) · [Mac package tests](macos-1.3.md#repeat-locally) · [Windows plan](windows-plan.md)
 
 ## Common test cases
 
@@ -80,7 +80,7 @@ On HP, use the [isolated workspace](windows-plan.md#working-on-the-test-laptop-a
 and `build.ps1` so an unrelated MSYS2 linker does not process the icon resources. Never
 substitute an older test host. Shell commands run on a hidden desktop: a swap-chain error
 `0x887A0022` there is not evidence of a failure on the visible desktop. Pipe GUI program
-output through PowerShell, check exit codes and use bounded tests. [Native checks](windows-phase-4.md#final-checks-for-130)
+output through PowerShell, check exit codes and use bounded tests. [Windows plan](windows-plan.md)
 cover the build and extracted package. Always follow with a person at the laptop.
 
 ## Release conventions
@@ -88,7 +88,7 @@ cover the build and extracted package. Always follow with a person at the laptop
 | Platform | Stable tag | Release ZIP | Updates |
 |---|---|---|---|
 | macOS | `vX.Y.Z` | `Snowdrift-X.Y.Z.zip` | [Swift](../macos/Sources/Snowdrift/AppWindow.swift) |
-| Windows | `windows-vX.Y.Z` | `Snowdrift-windows-X.Y.Z.zip` | [Rust](../windows/src/updates.rs) |
+| Windows | `windows-vX.Y.Z` | `Snowdrift-windows-X.Y.Z.zip` | separate Windows source |
 
 1. Use a clean, platform-specific commit. Match the app version, notes, screenshots and
    download links. Keep [the GPL and original MIT notice](../NOTICE) in the package and
@@ -101,7 +101,7 @@ cover the build and extracted package. Always follow with a person at the laptop
    digest. A queued runner or a timeout before any steps ran is different from a compiler
    error. Reuse an existing draft. After publication verify the tag, public ZIP digest,
    source archive, README images, install links and **About → Check for Updates**.
-4. Both update checks are manual, inspect the first 30 GitHub releases and ignore drafts,
+4. In the current development candidates, both update checks are manual, inspect the first 30 GitHub releases and ignore drafts,
    prereleases, malformed versions and the other platform. A stable release outranks the
    same version with a preview suffix. On Windows 10, repeat the check: closing the last
    WinRT apartment between workers caused the second check to crash. Keep the UI apartment

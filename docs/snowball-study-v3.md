@@ -6,11 +6,12 @@ It addresses the four refinements requested after take two: a smoother release,
 a less contrasting border, irregular residue, and varied small splashes that
 shrink and fade independently while the main mass slides.
 
-The accepted effect is already used by the normal snowball surprise in this
-development checkout on both macOS and Windows. The existing release candidates
-predate this redesign; carry these changes into the release sources, rebuild and
-retest before publishing. Native Windows rendering and performance still need
-the HP check when the owner confirms the laptop is available.
+The Mac 1.3.0 replacement now includes the accepted effect in the normal snowball
+surprise. See the [Mac release checks](macos-1.3.md). The implementation and checks
+below describe the design exercise in the development checkout, where both ports
+were updated. This Mac release retains the earlier Windows sources and atlas;
+the optimized Windows replacement remains local and will ship separately after
+the HP checks when the owner confirms the laptop is available.
 
 Open [the new comparison](previews/snowball-study-v3.html): **Take two** on the
 left and **Melting snow** on the right. Both sides embed their own native capture
